@@ -2,8 +2,9 @@
  * The achievements (design 121 "Logros"): which medals exist, in which game, and what each asks.
  *
  * <p><b>Counted per game.</b> Every medal is earned by a match (or tournament) OF THAT GAME, keyed
- * by the room's mod id lowercased ({@link modKeyOf}). The Asian Dynasties ({@link TAD_KEY}) has a
- * set of its own; every other mod — Wars of Liberty first — uses the {@link GENERAL_SET}.</p>
+ * by the room's mod id lowercased ({@link modKeyOf}). The Asian Dynasties ({@link TAD_KEY}) and Wars
+ * of Liberty ({@link WOL_SET}: the general medals plus its continents, its historical wars and the
+ * medals added on 2026-12-21) have sets of their own; every other mod uses the {@link GENERAL_SET}.</p>
  *
  * <p><b>This is data.</b> The evaluator (evaluate.ts) knows the KINDS below and nothing about
  * individual medals, so moving a medal to another metal, changing a goal or reordering a group is
@@ -18,7 +19,8 @@
  * know is printed by `achievements:backfill` — that is the check that they are complete.</p>
  */
 
-export type Metal = 'b' | 's' | 'g';
+/** Bronze, silver, gold, and platinum for the feats (2026-11-26; an older launcher draws it as bronze). */
+export type Metal = 'b' | 's' | 'g' | 'p';
 export type Ladder = 'default' | 'team';
 
 /** What an achievement asks. The evaluator implements each kind once. */
@@ -33,7 +35,7 @@ export type AchievementKind =
     | { kind: 'phoenix'; losses: number }
     | { kind: 'giant_slayer'; gap: number }
     | { kind: 'promotion' }
-    | { kind: 'on_top' }
+    | { kind: 'on_top'; places?: number }
     | { kind: 'distinct_civ_wins'; goal: number }
     | { kind: 'every_civ_win' }
     | { kind: 'same_civ_wins'; goal: number }
@@ -48,8 +50,32 @@ export type AchievementKind =
     | { kind: 'rules_win'; rules: readonly number[] }
     | { kind: 'distinct_opponents'; goal: number }
     | { kind: 'host'; goal: number }
-    | { kind: 'champion' }
-    | { kind: 'organiser' };
+    | { kind: 'champion'; goal?: number }
+    | { kind: 'organiser'; goal?: number }
+    | { kind: 'distinct_days_played'; goal: number }
+    | { kind: 'revenge' }
+    | { kind: 'formats_won'; formats: readonly string[] }
+    | { kind: 'quick_wins'; goal: number }
+    | { kind: 'tournament_played' }
+    | { kind: 'finalist' }
+    | { kind: 'civ_set_wins'; civs: readonly string[] }
+    | { kind: 'rated_win_streak'; ladder: Ladder; goal: number }
+    | { kind: 'collector'; share: number }
+    | { kind: 'day_played'; goal: number }
+    | { kind: 'distinct_months_played'; goal: number }
+    | { kind: 'perfect_placement'; ladder: Ladder }
+    | { kind: 'the_return'; idleDays: number }
+    | { kind: 'distinct_maps_won'; goal: number }
+    | { kind: 'same_map_wins'; goal: number }
+    | { kind: 'same_opponent_played'; goal: number }
+    | { kind: 'civs_with_wins'; wins: number; goal: number }
+    | { kind: 'placement_opponents'; goal: number }
+    | { kind: 'big_tournament'; players: number }
+    | { kind: 'every_round_won' }
+    | { kind: 'tournaments_in_a_row'; goal: number }
+    | { kind: 'month_highlight' }
+    | { kind: 'whole_group' }
+    | { kind: 'every_group' };
 
 export interface AchievementDef {
     /** Stable id; the launcher's string keys and stored rows use it. Never rename. */
@@ -65,7 +91,7 @@ export interface AchievementDef {
 
 export interface AchievementGroup {
     id: string;
-    /** The enamel colour the launcher paints the group's medals with, 0-6 (design 121's table). */
+    /** The enamel colour the launcher paints the group's medals with: 0-6 design 121's table, 7 the feats' steel. */
     enamel: number;
     name: string;
     items: readonly AchievementDef[];
@@ -97,11 +123,11 @@ const COMPETITIVE_1V1: AchievementGroup = {
             { kind: 'rated_won', ladder: 'default', goal: 10 }),
         a('gladiator', 'trophy', 'g', 'Gladiator', 'Win 50 competitive 1v1 matches',
             { kind: 'rated_won', ladder: 'default', goal: 50 }),
-        a('contender', 'climb', 'b', 'Contender', 'Reach 1600 ELO in 1v1',
+        a('elite', 'climb', 'b', 'Industrial in 1v1', 'Reach the Industrial rank in 1v1 (1400 ELO)',
+            { kind: 'elo', ladder: 'default', goal: 1400 }),
+        a('contender', 'climb', 's', 'Imperial in 1v1', 'Reach the Imperial rank in 1v1 (1600 ELO)',
             { kind: 'elo', ladder: 'default', goal: 1600 }),
-        a('elite', 'climb', 's', 'Elite', 'Reach 1700 ELO in 1v1',
-            { kind: 'elo', ladder: 'default', goal: 1700 }),
-        a('legend', 'climb', 'g', 'Legend', 'Reach 1800 ELO in 1v1',
+        a('legend', 'climb', 'g', 'Sovereign in 1v1', 'Reach the Sovereign rank in 1v1 (1800 ELO)',
             { kind: 'elo', ladder: 'default', goal: 1800 }),
     ],
 };
@@ -118,11 +144,11 @@ const COMPETITIVE_TEAMS: AchievementGroup = {
             { kind: 'rated_won', ladder: 'team', goal: 10 }),
         a('grand_alliance', 'crown', 'g', 'Grand Alliance', 'Win 50 competitive team matches',
             { kind: 'rated_won', ladder: 'team', goal: 50 }),
-        a('vanguard', 'climb', 'b', 'Vanguard', 'Reach 1600 ELO in Teams',
+        a('old_guard', 'climb', 'b', 'Industrial in Teams', 'Reach the Industrial rank in Teams (1400 ELO)',
+            { kind: 'elo', ladder: 'team', goal: 1400 }),
+        a('vanguard', 'climb', 's', 'Imperial in Teams', 'Reach the Imperial rank in Teams (1600 ELO)',
             { kind: 'elo', ladder: 'team', goal: 1600 }),
-        a('old_guard', 'climb', 's', 'Old Guard', 'Reach 1700 ELO in Teams',
-            { kind: 'elo', ladder: 'team', goal: 1700 }),
-        a('high_command', 'climb', 'g', 'High Command', 'Reach 1800 ELO in Teams',
+        a('high_command', 'climb', 'g', 'Sovereign in Teams', 'Reach the Sovereign rank in Teams (1800 ELO)',
             { kind: 'elo', ladder: 'team', goal: 1800 }),
     ],
 };
@@ -135,51 +161,110 @@ const PROMOTION = a('promotion', 'promotion', 'b', 'Promotion', 'Reach an age of
 const DIPLOMAT = a('diplomat', 'people', 'b', 'Diplomat', 'Play against 25 different players', { kind: 'distinct_opponents', goal: 25 });
 const CHAMPION = a('champion', 'trophy', 'g', 'Champion', 'Win a tournament', { kind: 'champion' });
 
-/** Wars of Liberty, and every mod without a set of its own. */
+// Beyond design 121 (2026-11-26): long goals for veterans, quick match, tournaments and three
+// small ones. Every game has them; they reuse the 21 icons the launcher already draws, so an
+// older launcher shows them too (with the English name sent alongside).
+const FIELD_MARSHAL = a('field_marshal', 'star', 'g', 'Field Marshal', 'Play 500 matches', { kind: 'played', goal: 500 });
+const STEADFAST = a('steadfast', 'clock', 's', 'Steadfast', 'Play on 30 different days', { kind: 'distinct_days_played', goal: 30 });
+const INVINCIBLE = a('invincible', 'flame', 'g', 'Invincible', 'Win 10 matches in a row', { kind: 'win_streak', goal: 10 });
+const REVENGE = a('revenge', 'sword', 'b', 'Revenge', 'Win a 1v1 against the player who beat you the last time you met', { kind: 'revenge' });
+const COSMOPOLITAN = a('cosmopolitan', 'globe', 'g', 'Cosmopolitan', 'Play against 100 different players', { kind: 'distinct_opponents', goal: 100 });
+const ALL_ROUNDER = a('all_rounder', 'star', 's', 'All-Rounder', 'Win a 1v1, a 2v2 and a 3v3', { kind: 'formats_won', formats: ['1v1', '2v2', '3v3'] });
+const READY_FOR_BATTLE = a('ready_for_battle', 'bolt', 'b', 'Ready for Battle', 'Win a quick match', { kind: 'quick_wins', goal: 1 });
+const SKIRMISHER = a('skirmisher', 'bolt', 's', 'Skirmisher', 'Win 10 quick matches', { kind: 'quick_wins', goal: 10 });
+const MINUTEMAN = a('minuteman', 'target', 'g', 'Minuteman', 'Win 50 quick matches', { kind: 'quick_wins', goal: 50 });
+const IN_THE_BRACKET = a('in_the_bracket', 'bracket', 'b', 'In the Bracket', 'Play a tournament match', { kind: 'tournament_played' });
+const FINALIST = a('finalist', 'trophy', 's', 'Finalist', 'Play the final of a tournament', { kind: 'finalist' });
+
+const MIRROR = a('mirror', 'people', 'b', 'Mirror', 'Win with the same civilization as your rival', { kind: 'mirror_win' });
+// Game rules as the room stores them (src/lobbies/gameRules.ts): 1 Classic, 2-5 Treaty
+// 10/20/30/40, 6 Treaty - No Blockade, 7 King of the Hill.
+const NON_AGGRESSION_PACT = a('non_aggression_pact', 'check', 'b', 'Non-Aggression Pact', 'Win a match with treaty rules', { kind: 'rules_win', rules: [2, 3, 4, 5, 6] });
+const LONG_TREATY = a('long_treaty', 'clock', 's', 'Long Treaty', 'Win a 40-minute treaty match', { kind: 'rules_win', rules: [5] });
+const KING_OF_THE_HILL = a('king_of_the_hill', 'crown', 's', 'King of the Hill', 'Win a match with that rule', { kind: 'rules_win', rules: [7] });
+
+const FIRST_STEPS: AchievementGroup = {
+    id: 'first_steps', enamel: 0, name: 'First steps', items: [
+        a('baptism_of_fire', 'sword', 'b', 'Baptism of Fire', 'Play your first multiplayer match', { kind: 'played', goal: 1 }),
+        FIRST_BLOOD,
+        a('veteran', 'shield', 's', 'Veteran', 'Play 100 matches', { kind: 'played', goal: 100 }),
+        CONQUEROR,
+        FIELD_MARSHAL,
+        STEADFAST,
+    ],
+};
+
+const STREAKS_RANKING: AchievementGroup = {
+    id: 'streaks_ranking', enamel: 1, name: 'Streaks and ranking', items: [
+        UNSTOPPABLE,
+        INVINCIBLE,
+        a('phoenix', 'phoenix', 'b', 'Phoenix', 'Win after losing 3 in a row', { kind: 'phoenix', losses: 3 }),
+        REVENGE,
+        GIANT_SLAYER,
+        a('graduate', 'cap', 'b', 'Graduate', 'Finish your placement matches', { kind: 'graduate', ladder: 'default' }),
+        PROMOTION,
+        a('on_top', 'crown', 'g', 'On Top', 'Enter the podium (top 3)', { kind: 'on_top' }),
+    ],
+};
+
+const AMBASSADOR = a('ambassador', 'flag', 's', 'Ambassador', 'Win with 10 different civilizations', { kind: 'distinct_civ_wins', goal: 10 });
+const CITIZEN = a('citizen_of_the_world', 'globe', 'g', 'Citizen of the World', 'Win with every civilization of the mod', { kind: 'every_civ_win' });
+const SPECIALIST = a('specialist', 'star', 's', 'Specialist', 'Win 25 matches with the same civilization', { kind: 'same_civ_wins', goal: 25 });
+const CARTOGRAPHER = a('cartographer', 'compass', 's', 'Cartographer', 'Play on 20 different maps', { kind: 'distinct_maps_played', goal: 20 });
+
+const FORMATS: AchievementGroup = {
+    id: 'formats', enamel: 5, name: 'Formats', items: [
+        a('brothers_in_arms', 'people', 'b', 'Brothers in Arms', 'Win 10 team matches', { kind: 'team_wins', goal: 10 }),
+        ALL_ROUNDER,
+        a('lightning_war', 'bolt', 's', 'Lightning War', 'Win a match shorter than 15 minutes', { kind: 'short_win', maxSeconds: 15 * 60 }),
+        a('endless_siege', 'clock', 'b', 'Endless Siege', 'Win a match longer than 60 minutes', { kind: 'long_win', minSeconds: 60 * 60 }),
+        READY_FOR_BATTLE,
+        SKIRMISHER,
+        MINUTEMAN,
+    ],
+};
+
+const COMMUNITY: AchievementGroup = {
+    id: 'community', enamel: 6, name: 'Community', items: [
+        DIPLOMAT,
+        COSMOPOLITAN,
+        a('host', 'host', 's', 'Host', 'Create 20 rooms that get played', { kind: 'host', goal: 20 }),
+        IN_THE_BRACKET,
+        FINALIST,
+        CHAMPION,
+        a('organiser', 'bracket', 's', 'Organiser', 'Organise a tournament that reaches the end', { kind: 'organiser' }),
+    ],
+};
+
+/**
+ * The feats (2026-11-26): very hard, never impossible — each is a step past a medal somebody already
+ * holds, or a place that somebody always occupies. Platinum, last in every game. "Living Legend" is
+ * three in four of the game's other medals, counting the stored ones (a medal is never lost).
+ */
+const FEATS: AchievementGroup = {
+    id: 'feats', enamel: 7, name: 'Feats', items: [
+        a('grandmaster', 'climb', 'p', 'Grandmaster', 'Reach 1900 ELO in 1v1', { kind: 'elo', ladder: 'default', goal: 1900 }),
+        a('number_one', 'crown', 'p', 'Number One', 'Be first on a ranking of 10 or more', { kind: 'on_top', places: 1 }),
+        a('iron_streak', 'flame', 'p', 'Iron Streak', 'Win 10 competitive 1v1 matches in a row', { kind: 'rated_win_streak', ladder: 'default', goal: 10 }),
+        a('centurion', 'sword', 'p', 'Centurion', 'Win 100 competitive 1v1 matches', { kind: 'rated_won', ladder: 'default', goal: 100 }),
+        a('legion', 'people', 'p', 'Legion', 'Win 100 competitive team matches', { kind: 'rated_won', ladder: 'team', goal: 100 }),
+        a('emperor', 'shield', 'p', 'Emperor', 'Win 250 matches', { kind: 'won', goal: 250 }),
+        a('virtuoso', 'flag', 'p', 'Virtuoso', 'Win 100 matches with the same civilization', { kind: 'same_civ_wins', goal: 100 }),
+        a('triple_crown', 'trophy', 'p', 'Triple Crown', 'Win 3 tournaments', { kind: 'champion', goal: 3 }),
+        a('living_legend', 'star', 'p', 'Living Legend', 'Earn three in four of this game\'s medals', { kind: 'collector', share: 0.75 }),
+    ],
+};
+
+/** Every mod without a set of its own. Wars of Liberty's ({@link WOL_SET}) is this plus its civilizations. */
 export const GENERAL_SET: readonly AchievementGroup[] = [
-    {
-        id: 'first_steps', enamel: 0, name: 'First steps', items: [
-            a('baptism_of_fire', 'sword', 'b', 'Baptism of Fire', 'Play your first multiplayer match', { kind: 'played', goal: 1 }),
-            FIRST_BLOOD,
-            a('veteran', 'shield', 's', 'Veteran', 'Play 100 matches', { kind: 'played', goal: 100 }),
-            CONQUEROR,
-        ],
-    },
-    {
-        id: 'streaks_ranking', enamel: 1, name: 'Streaks and ranking', items: [
-            UNSTOPPABLE,
-            a('phoenix', 'phoenix', 'b', 'Phoenix', 'Win after losing 3 in a row', { kind: 'phoenix', losses: 3 }),
-            GIANT_SLAYER,
-            a('graduate', 'cap', 'b', 'Graduate', 'Finish your placement matches', { kind: 'graduate', ladder: 'default' }),
-            PROMOTION,
-            a('on_top', 'crown', 'g', 'On Top', 'Enter the podium (top 3)', { kind: 'on_top' }),
-        ],
-    },
+    FIRST_STEPS,
+    STREAKS_RANKING,
     COMPETITIVE_1V1,
     COMPETITIVE_TEAMS,
-    {
-        id: 'civs_maps', enamel: 4, name: 'Civilizations and maps', items: [
-            a('ambassador', 'flag', 's', 'Ambassador', 'Win with 10 different civilizations', { kind: 'distinct_civ_wins', goal: 10 }),
-            a('citizen_of_the_world', 'globe', 'g', 'Citizen of the World', 'Win with every civilization of the mod', { kind: 'every_civ_win' }),
-            a('specialist', 'star', 's', 'Specialist', 'Win 25 matches with the same civilization', { kind: 'same_civ_wins', goal: 25 }),
-            a('cartographer', 'compass', 's', 'Cartographer', 'Play on 20 different maps', { kind: 'distinct_maps_played', goal: 20 }),
-        ],
-    },
-    {
-        id: 'formats', enamel: 5, name: 'Formats', items: [
-            a('brothers_in_arms', 'people', 'b', 'Brothers in Arms', 'Win 10 team matches', { kind: 'team_wins', goal: 10 }),
-            a('lightning_war', 'bolt', 's', 'Lightning War', 'Win a match shorter than 15 minutes', { kind: 'short_win', maxSeconds: 15 * 60 }),
-            a('endless_siege', 'clock', 'b', 'Endless Siege', 'Win a match longer than 60 minutes', { kind: 'long_win', minSeconds: 60 * 60 }),
-        ],
-    },
-    {
-        id: 'community', enamel: 6, name: 'Community', items: [
-            DIPLOMAT,
-            a('host', 'host', 's', 'Host', 'Create 20 rooms that get played', { kind: 'host', goal: 20 }),
-            CHAMPION,
-            a('organiser', 'bracket', 's', 'Organiser', 'Organise a tournament that reaches the end', { kind: 'organiser' }),
-        ],
-    },
+    { id: 'civs_maps', enamel: 4, name: 'Civilizations and maps', items: [AMBASSADOR, CITIZEN, SPECIALIST, CARTOGRAPHER] },
+    FORMATS,
+    COMMUNITY,
+    FEATS,
 ];
 
 /** The Asian Dynasties: the game's own medals, the two competitive groups, and the general ones. */
@@ -200,7 +285,7 @@ export const TAD_SET: readonly AchievementGroup[] = [
                 { kind: 'matchup_win', mine: 'native', theirs: 'european' }),
             a('duel_of_dynasties', 'flag', 's', 'Duel of Dynasties', 'Win with Chinese against Japanese, or the other way round',
                 { kind: 'matchup_win', mine: ['chinese'], theirs: ['japanese'], either: true }),
-            a('mirror', 'people', 'b', 'Mirror', 'Win with the same civilization as your rival', { kind: 'mirror_win' }),
+            MIRROR,
         ],
     },
     {
@@ -212,11 +297,9 @@ export const TAD_SET: readonly AchievementGroup[] = [
     },
     {
         id: 'room_rules', enamel: 5, name: 'Room rules', items: [
-            // Game rules as the room stores them (src/lobbies/gameRules.ts): 1 Classic, 2-5 Treaty
-            // 10/20/30/40, 6 Treaty - No Blockade, 7 King of the Hill.
-            a('non_aggression_pact', 'check', 'b', 'Non-Aggression Pact', 'Win a match with treaty rules', { kind: 'rules_win', rules: [2, 3, 4, 5, 6] }),
-            a('long_treaty', 'clock', 's', 'Long Treaty', 'Win a 40-minute treaty match', { kind: 'rules_win', rules: [5] }),
-            a('king_of_the_hill', 'crown', 's', 'King of the Hill', 'Win a match with that rule', { kind: 'rules_win', rules: [7] }),
+            NON_AGGRESSION_PACT,
+            LONG_TREATY,
+            KING_OF_THE_HILL,
             a('classic', 'shield', 'b', 'Classic', 'Win a match with the Classic rules', { kind: 'rules_win', rules: [1] }),
         ],
     },
@@ -224,9 +307,16 @@ export const TAD_SET: readonly AchievementGroup[] = [
     COMPETITIVE_TEAMS,
     {
         id: 'general', enamel: 6, name: 'General', items: [
-            FIRST_BLOOD, CONQUEROR, UNSTOPPABLE, GIANT_SLAYER, PROMOTION, DIPLOMAT, CHAMPION,
+            FIRST_BLOOD, CONQUEROR, FIELD_MARSHAL, STEADFAST, UNSTOPPABLE, INVINCIBLE, REVENGE, GIANT_SLAYER, PROMOTION,
         ],
     },
+    {
+        id: 'formats', enamel: 5, name: 'Formats', items: [ALL_ROUNDER, READY_FOR_BATTLE, SKIRMISHER, MINUTEMAN],
+    },
+    {
+        id: 'community', enamel: 0, name: 'Community', items: [DIPLOMAT, COSMOPOLITAN, IN_THE_BRACKET, FINALIST, CHAMPION],
+    },
+    FEATS,
 ];
 
 /**
@@ -261,6 +351,138 @@ export const CIV_LISTS: Readonly<Record<string, readonly string[]>> = Object.fre
         'Lakota', 'Mapuche', 'Tupi', 'Maori',
     ].map(civKey),
 });
+
+const civs = (...names: string[]): readonly string[] => names.map(civKey);
+
+/**
+ * Wars of Liberty's civilizations by continent. Together they are the whole of {@link CIV_LISTS}.wol,
+ * each exactly once (catalog.test.ts pins it), so the four are the steps to "Citizen of the World".
+ */
+export const WOL_CONTINENTS = Object.freeze({
+    africa_oceania: civs('Ethiopians', 'Egyptians', 'Zulu', 'Australians', 'Maori'),
+    eastern_empires: civs('Chinese', 'Indians', 'Japanese', 'Koreans', 'Afghans', 'Persians', 'Saudis', 'Uzbeks'),
+    old_continent: civs(
+        'Austro-Hungarians', 'Belgians', 'British', 'Danes', 'Dutch', 'French', 'Germans', 'Italians',
+        'Ottomans', 'Portuguese', 'Russians', 'Spanish', 'Swedes', 'Bulgarians', 'Greeks', 'Romanians', 'Serbians'),
+    the_americas: civs(
+        'United States', 'Canadians', 'Argentines', 'Bolivians', 'Brazilians', 'Central Americans', 'Chileans',
+        'Colombians', 'Haitians', 'Mexicans', 'Paraguayans', 'Peruvians', 'Uruguayans',
+        'Haudenosaunee', 'Inca', 'Lakota', 'Mapuche', 'Tupi'),
+});
+
+/** The former Spanish colonies Wars of Liberty plays (not Brazil, Portuguese; not Haiti, French). */
+const SPANISH_AMERICA = civs(
+    'Argentines', 'Bolivians', 'Central Americans', 'Chileans', 'Colombians', 'Mexicans',
+    'Paraguayans', 'Peruvians', 'Uruguayans');
+
+const war = (id: string, icon: string, metal: Metal, name: string, condition: string,
+    one: readonly string[], other: readonly string[]): AchievementDef =>
+    a(id, icon, metal, name, condition, { kind: 'matchup_win', mine: one, theirs: other, either: true });
+
+const continent = (id: keyof typeof WOL_CONTINENTS, icon: string, metal: Metal, name: string, condition: string) =>
+    a(id, icon, metal, name, condition, { kind: 'civ_set_wins', civs: WOL_CONTINENTS[id] });
+
+/** A shared group with more medals after its own. */
+const plus = (g: AchievementGroup, ...more: AchievementDef[]): AchievementGroup => ({ ...g, items: [...g.items, ...more] });
+
+/**
+ * Wars of Liberty: the general set, its civilizations by continent, the wars of the century, and the
+ * 29 medals of 2026-12-21 («Logros nuevos», docs/design_medallas in the launcher repo). The design's
+ * thirtieth, "Win with 5 different decks", is not here: a recording does not say which deck was used.
+ */
+export const WOL_SET: readonly AchievementGroup[] = [
+    plus(FIRST_STEPS,
+        a('marathon', 'bolt', 'b', 'Marathon', 'Play 5 matches in one day', { kind: 'day_played', goal: 5 }),
+        a('year_of_service', 'clock', 'g', 'Year of Service', 'Play in 12 different months', { kind: 'distinct_months_played', goal: 12 })),
+    plus(STREAKS_RANKING,
+        a('perfect_placement', 'check', 'g', 'Perfect Placement', 'Win every one of your placement matches', { kind: 'perfect_placement', ladder: 'default' }),
+        a('the_return', 'phoenix', 'b', 'The Return', 'Win a competitive match after 30 days without playing', { kind: 'the_return', idleDays: 30 })),
+    COMPETITIVE_1V1,
+    COMPETITIVE_TEAMS,
+    {
+        id: 'civs_maps', enamel: 4, name: 'Civilizations and maps', items: [
+            AMBASSADOR,
+            continent('africa_oceania', 'compass', 'b', 'Africa and Oceania', 'Win with each civilization of Africa and Oceania'),
+            continent('eastern_empires', 'star', 's', 'Eastern Empires', 'Win with each civilization of Asia'),
+            continent('old_continent', 'crown', 's', 'Old Continent', 'Win with each civilization of Europe'),
+            continent('the_americas', 'flag', 's', 'The Americas', 'Win with each civilization of the Americas'),
+            CITIZEN,
+            SPECIALIST,
+            CARTOGRAPHER,
+            a('explorer', 'compass', 's', 'Explorer', 'Win on 10 different maps', { kind: 'distinct_maps_won', goal: 10 }),
+        ],
+    },
+    {
+        id: 'historical_wars', enamel: 1, name: 'Historical wars', items: [
+            war('war_triple_alliance', 'people', 'b', 'Triple Alliance', 'Win Paraguayans vs Argentines, Brazilians or Uruguayans, either side',
+                civs('Paraguayans'), civs('Argentines', 'Brazilians', 'Uruguayans')),
+            war('war_pacific', 'compass', 'b', 'War of the Pacific', 'Win Chileans vs Peruvians or Bolivians, either side',
+                civs('Chileans'), civs('Peruvians', 'Bolivians')),
+            war('war_independence', 'flag', 'b', 'Independence', 'Win a former Spanish colony vs Spain, either side',
+                SPANISH_AMERICA, civs('Spanish')),
+            war('war_crimean', 'shield', 'b', 'Crimean War', 'Win Russians vs Ottomans, British or French, either side',
+                civs('Russians'), civs('Ottomans', 'British', 'French')),
+            war('war_mexican_american', 'target', 's', 'Mexican-American War', 'Win Mexicans vs the United States, either side',
+                civs('Mexicans'), civs('United States')),
+            war('war_franco_prussian', 'crown', 's', 'Franco-Prussian War', 'Win French vs Germans, either side',
+                civs('French'), civs('Germans')),
+            war('war_anglo_zulu', 'sword', 's', 'Anglo-Zulu War', 'Win British vs Zulu, either side',
+                civs('British'), civs('Zulu')),
+            war('war_russo_japanese', 'star', 's', 'Russo-Japanese War', 'Win Russians vs Japanese, either side',
+                civs('Russians'), civs('Japanese')),
+            war('war_napoleonic', 'sword', 's', 'Napoleonic Wars', 'Win French vs British or Spanish, either side',
+                civs('French'), civs('British', 'Spanish')),
+            war('war_haitian_revolution', 'flame', 'b', 'Haitian Revolution', 'Win Haitians vs French, either side',
+                civs('Haitians'), civs('French')),
+            war('war_1812', 'flag', 'b', 'War of 1812', 'Win United States vs British or Canadians, either side',
+                civs('United States'), civs('British', 'Canadians')),
+            war('war_cisplatine', 'compass', 'b', 'Cisplatine War', 'Win Argentines vs Brazilians, either side',
+                civs('Argentines'), civs('Brazilians')),
+            war('war_opium', 'target', 's', 'Opium Wars', 'Win British or French vs Chinese, either side',
+                civs('British', 'French'), civs('Chinese')),
+            war('war_french_intervention', 'shield', 'b', 'French Intervention', 'Win French vs Mexicans, either side',
+                civs('French'), civs('Mexicans')),
+            war('war_sino_japanese', 'star', 's', 'Sino-Japanese War', 'Win Chinese vs Japanese, either side',
+                civs('Chinese'), civs('Japanese')),
+            war('war_spanish_american', 'crown', 's', 'Spanish-American War', 'Win Spanish vs the United States, either side',
+                civs('Spanish'), civs('United States')),
+            a('historian', 'cap', 'g', 'Historian', 'Win every historical war', { kind: 'whole_group' }),
+        ],
+    },
+    {
+        id: 'rivalries', enamel: 0, name: 'Rivalries', items: [
+            MIRROR,
+            a('old_acquaintances', 'people', 'b', 'Old Acquaintances', 'Play 10 matches against the same player', { kind: 'same_opponent_played', goal: 10 }),
+            a('triple_threat', 'star', 's', 'Triple Threat', 'Win 10 matches with each of three civilizations', { kind: 'civs_with_wins', wins: 10, goal: 3 }),
+            a('home_turf', 'flag', 's', 'Home Turf', 'Win 10 matches on the same map', { kind: 'same_map_wins', goal: 10 }),
+        ],
+    },
+    FORMATS,
+    {
+        id: 'room_rules', enamel: 5, name: 'Room rules', items: [
+            NON_AGGRESSION_PACT,
+            LONG_TREATY,
+            a('no_blockade', 'shield', 's', 'No Blockade', 'Win a treaty match with no blockade', { kind: 'rules_win', rules: [6] }),
+            KING_OF_THE_HILL,
+        ],
+    },
+    plus(COMMUNITY,
+        a('welcome_party', 'people', 's', 'Welcome Party', 'Play competitive matches against 5 players who are in placement', { kind: 'placement_opponents', goal: 5 }),
+        a('big_stage', 'bracket', 'b', 'Big Stage', 'Play in a tournament of 16 players or more', { kind: 'big_tournament', players: 16 }),
+        // A knock-out with one game a round has no champion who lost one, so "without losing" alone
+        // would be Champion again: what this asks is a title with no bye, walkover or disqualification.
+        a('flawless', 'trophy', 'g', 'Flawless', 'Win a tournament by playing and winning every round', { kind: 'every_round_won' }),
+        a('patron', 'host', 'g', 'Patron', 'Organise 3 tournaments that reach the end', { kind: 'organiser', goal: 3 }),
+        a('player_of_the_month', 'crown', 'g', 'Player of the Month', 'Appear in the highlights of a month', { kind: 'month_highlight' })),
+    {
+        ...FEATS, items: [
+            ...FEATS.items.filter((i) => i.rule.kind !== 'collector'),
+            a('back_to_back', 'trophy', 'p', 'Back to Back', 'Win two tournaments in a row', { kind: 'tournaments_in_a_row', goal: 2 }),
+            a('polymath', 'globe', 'p', 'Polymath', 'Hold a medal in every group', { kind: 'every_group' }),
+            ...FEATS.items.filter((i) => i.rule.kind === 'collector'),
+        ],
+    },
+];
 
 /** TAD's three families, by the English display name (the canonical key). */
 export const TAD_FAMILIES: Readonly<Record<CivFamily, readonly string[]>> = Object.freeze({
@@ -317,6 +539,7 @@ export function mapKey(name: string | null | undefined): string {
 /** The groups a game's medals come in, with "Citizen of the World" only where the civ list is known. */
 export function catalogFor(modKey: string): readonly AchievementGroup[] {
     if (modKey === TAD_KEY) return TAD_SET;
+    if (modKey === 'wol') return WOL_SET;
     if (CIV_LISTS[modKey]) return GENERAL_SET;
     return GENERAL_SET.map((g) => g.id !== 'civs_maps'
         ? g
@@ -328,6 +551,11 @@ export function medalCount(modKey: string): number {
     let n = 0;
     for (const g of catalogFor(modKey)) for (const i of g.items) n += i.rule.kind === 'promotion' ? PROMOTION_TIERS.length : 1;
     return n;
+}
+
+/** How many of a game's other medals "Living Legend" asks: the share of all of them but itself, rounded up. */
+export function collectorGoal(modKey: string, share = 0.75): number {
+    return Math.ceil(share * (medalCount(modKey) - 1));
 }
 
 /** One achievement of a game with the group it sits in, or null when the game has no such medal. */

@@ -18,7 +18,7 @@ import type { AppContext } from '../src/context';
 import type { CliCtx } from './adminTournaments';
 import { allOf, civKey, mapKey, CIV_LISTS, MAP_LISTS, TAD_FAMILIES, TAD_KEY } from '../src/achievements/catalog';
 import { evaluate } from '../src/achievements/evaluate';
-import { awardNew, loadEvalInput, loadPosition, revoke, achievementsEpochMs } from '../src/achievements/store';
+import { awardNew, loadEvalInput, loadHighlightMonths, loadPosition, revoke, achievementsEpochMs } from '../src/achievements/store';
 import { isCountable } from '../src/achievements/rules';
 
 export const ACHIEVEMENT_COMMANDS = ['achievements:backfill', 'achievements:revoke'] as const;
@@ -49,10 +49,11 @@ export async function cmdAchievementsBackfill(ctx: AppContext, cli: CliCtx): Pro
     let players = 0;
     let written = 0;
     const epoch = await achievementsEpochMs(db);
+    const named = await loadHighlightMonths(ctx, Date.now());
     for (const u of users.results ?? []) {
         if (!u.id) continue;
         players++;
-        const input = await loadEvalInput(db, u.id, Date.now(), await loadPosition(ctx, u.id));
+        const input = await loadEvalInput(db, u.id, Date.now(), await loadPosition(ctx, u.id), named);
         for (const m of input.matches) {
             if (onlyMod && m.modKey !== onlyMod) continue;
             if (!isCountable(m)) continue;

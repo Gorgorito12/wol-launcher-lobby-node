@@ -18,10 +18,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const STORE = readFileSync('src/tournaments/store.ts', 'utf8');
-const AUTH = readFileSync('src/middleware/auth.ts', 'utf8');
-const REST = readFileSync('src/tournaments/rest.ts', 'utf8');
-const MIGRATION = readFileSync('migrations/0016_tournament_managers.sql', 'utf8');
+/** A source file with plain line ends: a Windows checkout has \r\n, and the patterns below say \n. */
+const source = (path: string) => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
+
+const STORE = source('src/tournaments/store.ts');
+const AUTH = source('src/middleware/auth.ts');
+const REST = source('src/tournaments/rest.ts');
+const MIGRATION = source('migrations/0016_tournament_managers.sql');
 
 // ---------------------------------------------------------------- the grant is per tournament
 
@@ -31,11 +34,14 @@ test('THE ONE THAT MATTERS: every manager statement is scoped to one tournament'
     for (const fn of ['isManager', 'listManagers', 'insertManager', 'deleteManager']) {
         const start = STORE.indexOf(`export async function ${fn}(`);
         assert.ok(start > 0, `${fn} is gone`);
-        const body = STORE.slice(start, start + 900);
+        // This function alone: a fixed length once reached the next one, whose WHERE then passed for it.
+        const body = STORE.slice(start, STORE.indexOf('\n}\n', start));
         assert.match(body, /tournament_managers/, `${fn} stopped using the table`);
         assert.match(
             body,
-            /tournament_id\s*=\s*\?/,
+            fn === 'insertManager'
+                ? /tournament_managers \(tournament_id,[\s\S]*\.bind\(tournamentId,/
+                : /tournament_id\s*=\s*\?/,
             `${fn} must bind tournament_id, or the grant leaves its tournament`,
         );
     }

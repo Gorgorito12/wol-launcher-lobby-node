@@ -11,8 +11,11 @@ import type { Db } from '../db';
 import type { AppContext } from '../context';
 import { sqliteTimestampToMs, toSqliteText } from '../lib/time';
 import { catalogFor, modKeyOf, PROMOTION_TIERS, type Ladder } from './catalog';
-import { evaluate, type EvalInput, type MatchRow, type DatedEvent, type ModProgress, type LadderPosition } from './evaluate';
-import { MEDAL_MIN_DURATION_SECONDS, TOURNAMENT_MIN_PLAYED } from './rules';
+import {
+    evaluate, type EvalInput, type MatchRow, type DatedEvent, type ModProgress, type LadderPosition, type TournamentRun,
+} from './evaluate';
+import { HIGHLIGHT_SETTLE_MS, MEDAL_MIN_DURATION_SECONDS, TOURNAMENT_MIN_PLAYED } from './rules';
+import { placementRequired } from '../elo/placement';
 
 export const ACHIEVEMENTS_MIGRATION = '0036_achievements.sql';
 
@@ -48,21 +51,23 @@ function parseRoster(json: string | null): Set<string> | null {
 const msOf = (ts: string | null | undefined): number => sqliteTimestampToMs(ts ?? null) ?? 0;
 
 /**
- * Everything evaluate.ts needs about one player, in nine indexed queries. `position` is asked only
- * when the caller wants the age and the podium judged now (never for a backfill of old rows).
+ * Everything evaluate.ts needs about one player, in ten indexed queries. `position` is asked only
+ * when the caller wants the age and the podium judged now (never for a backfill of old rows), and
+ * `named` ({@link loadHighlightMonths}) only when it is going to write what it finds.
  */
 export async function loadEvalInput(
     db: Db,
     userId: string,
     nowMs: number,
     position?: Partial<Record<Ladder, LadderPosition>>,
+    named?: ReadonlyArray<NamedMonth>,
 ): Promise<EvalInput> {
     const own = await db.prepare(
         `SELECT m.id AS match_id, m.created_at, m.lobby_id,
                 COALESCE(l.mod_id, m.mod_id) AS mod_id,
                 m.map_name, m.duration_seconds, m.rated, m.unrated_reason, m.decided_by,
                 COALESCE(m.rating_mode, 'default') AS rating_mode, m.elo_factor,
-                l.game_rules, l.roster_at_start,
+                l.game_rules, l.roster_at_start, l.matchmaking_match_id,
                 p.team, p.civ, p.result, p.rating_before, p.rating_after
            FROM match_participants p
            JOIN matches m ON m.id = p.match_id
@@ -74,6 +79,7 @@ export async function loadEvalInput(
         map_name: string | null; duration_seconds: number | null; rated: number | null;
         unrated_reason: string | null; decided_by: string | null; rating_mode: string;
         elo_factor: number | null; game_rules: number | null; roster_at_start: string | null;
+        matchmaking_match_id: string | null;
         team: number | null; civ: string | null; result: number;
         rating_before: number | null; rating_after: number | null;
     }>();
@@ -87,10 +93,14 @@ export async function loadEvalInput(
         match_id: string; user_id: string; team: number | null; civ: string | null;
         result: number; rating_before: number | null;
     }>();
+    const placing = await placementMatchesOfRivals(db, userId);
     const othersOf = new Map<string, MatchRow['others']>();
     for (const o of others.results ?? []) {
         const list = othersOf.get(o.match_id) ?? [];
-        list.push({ userId: o.user_id, team: o.team, civ: o.civ, result: o.result, ratingBefore: o.rating_before });
+        list.push({
+            userId: o.user_id, team: o.team, civ: o.civ, result: o.result, ratingBefore: o.rating_before,
+            inPlacement: placing.has(`${o.match_id}|${o.user_id}`),
+        });
         othersOf.set(o.match_id, list);
     }
 
@@ -118,6 +128,7 @@ export async function loadEvalInput(
             ratingBefore: r.rating_before,
             ratingAfter: r.rating_after,
             others: list,
+            quickMatch: !!r.matchmaking_match_id,
         };
     });
 
@@ -157,6 +168,46 @@ export async function loadEvalInput(
         `SELECT t.id, t.mod_id, t.finished_at FROM tournaments t
           WHERE t.owner_user_id = ? AND t.status = 'finished' AND ${playedGames} >= ?
           ORDER BY t.finished_at ASC`);
+    // "In the Bracket": a game he actually played (not a bye, a walkover or a disqualification),
+    // dated by the first one. "Finalist": the last round of a finished tournament, played.
+    const playedTm = `JOIN tournament_matches tm ON tm.outcome = 'played'
+                       AND (tm.entrant1_id = em.entrant_id OR tm.entrant2_id = em.entrant_id)
+                     JOIN tournaments t ON t.id = tm.tournament_id`;
+    const played = await db.prepare(
+        `SELECT t.id, t.mod_id, MIN(tm.decided_at) AS first_game,
+                CASE WHEN t.status = 'finished' THEN t.finished_at END AS finished_at,
+                MAX(t.winner_entrant_id = em.entrant_id) AS won,
+                (SELECT COUNT(DISTINCT pm.user_id) FROM tournament_entrants pe
+                   JOIN tournament_entrant_members pm ON pm.entrant_id = pe.id
+                  WHERE pe.tournament_id = t.id
+                    AND EXISTS (SELECT 1 FROM tournament_matches x
+                                 WHERE x.tournament_id = t.id AND (x.entrant1_id = pe.id OR x.entrant2_id = pe.id))) AS players,
+                (SELECT COUNT(*) FROM tournament_matches x
+                  WHERE x.tournament_id = t.id AND (x.entrant1_id = em.entrant_id OR x.entrant2_id = em.entrant_id)
+                    AND x.outcome IS NOT 'played') AS not_played
+           FROM tournament_entrant_members em
+           ${playedTm}
+          WHERE em.user_id = ? AND t.status IN ('running', 'finished') AND ${playedGames} >= ?
+          GROUP BY t.id
+          ORDER BY first_game ASC`,
+    ).bind(userId, TOURNAMENT_MIN_PLAYED).all<{
+        id: string; mod_id: string | null; first_game: string | null; finished_at: string | null;
+        won: number | null; players: number; not_played: number;
+    }>();
+    const tournamentsPlayed: TournamentRun[] = (played.results ?? []).map((r) => ({
+        modKey: modKeyOf(r.mod_id), atMs: msOf(r.first_game), tournamentId: r.id, players: r.players,
+        ...(r.finished_at ? { finishedAtMs: msOf(r.finished_at) } : {}),
+        won: r.won === 1,
+        everyRoundPlayed: r.not_played === 0,
+    }));
+    const finalistOf = await tournamentEvents(
+        `SELECT t.id, t.mod_id, t.finished_at
+           FROM tournament_entrant_members em
+           ${playedTm}
+          WHERE em.user_id = ? AND t.status = 'finished' AND ${playedGames} >= ?
+            AND tm.round = (SELECT MAX(x.round) FROM tournament_matches x WHERE x.tournament_id = t.id)
+          GROUP BY t.id
+          ORDER BY t.finished_at ASC`);
 
     const ratings = await db.prepare(
         `SELECT mode, games_played FROM player_ratings WHERE user_id = ?`,
@@ -164,7 +215,101 @@ export async function loadEvalInput(
     const gamesPlayed: Record<Ladder, number> = { default: 0, team: 0 };
     for (const r of ratings.results ?? []) if (r.mode === 'default' || r.mode === 'team') gamesPlayed[r.mode] = r.games_played;
 
-    return { userId, nowMs, matches, hostedRooms, championOf, organiserOf, gamesPlayed, position };
+    const held: Record<string, string[]> = {};
+    for (const r of await listEarned(db, userId)) (held[r.mod_key] ??= []).push(`${r.achievement_id}|${r.tier}`);
+
+    return {
+        userId, nowMs, matches, hostedRooms, championOf, organiserOf, tournamentsPlayed, finalistOf,
+        highlightOf: highlightEvents(userId, matches, named ?? []),
+        gamesPlayed, held, position,
+    };
+}
+
+/**
+ * The rated matches in which a rival of his was still in placement, as "match|rival": one of that
+ * rival's first ten (five in teams) rated matches on its ladder.
+ */
+async function placementMatchesOfRivals(db: Db, userId: string): Promise<Set<string>> {
+    const rows = await db.prepare(
+        `WITH rivals AS (
+             SELECT DISTINCT b.user_id
+               FROM match_participants a
+               JOIN match_participants b ON b.match_id = a.match_id AND b.user_id <> a.user_id
+              WHERE a.user_id = ?),
+         rated AS (
+             SELECT p.user_id, m.id AS match_id, COALESCE(m.rating_mode, 'default') AS mode,
+                    ROW_NUMBER() OVER (PARTITION BY p.user_id, COALESCE(m.rating_mode, 'default')
+                                       ORDER BY m.created_at, m.id) AS n
+               FROM rivals r
+               JOIN match_participants p ON p.user_id = r.user_id
+               JOIN matches m ON m.id = p.match_id
+              WHERE m.rated = 1)
+         SELECT user_id, match_id, mode, n FROM rated
+          WHERE n <= ?
+            AND EXISTS (SELECT 1 FROM match_participants me WHERE me.match_id = rated.match_id AND me.user_id = ?)`,
+    ).bind(userId, Math.max(placementRequired('default'), placementRequired('team')), userId)
+        .all<{ user_id: string; match_id: string; mode: string; n: number }>();
+    return new Set((rows.results ?? [])
+        .filter((r) => r.n <= placementRequired(r.mode === 'team' ? 'team' : 'default'))
+        .map((r) => `${r.match_id}|${r.user_id}`));
+}
+
+/** A closed month and everybody its highlights name. */
+export interface NamedMonth {
+    startMs: number;
+    endMs: number;
+    users: readonly string[];
+}
+
+/** The months that name him, each in the game he played the most rated matches of that month. */
+function highlightEvents(userId: string, matches: readonly MatchRow[], named: ReadonlyArray<NamedMonth>): DatedEvent[] {
+    const out: DatedEvent[] = [];
+    for (const month of named) {
+        if (!month.users.includes(userId)) continue;
+        const per = new Map<string, number>();
+        for (const m of matches) {
+            if (m.rated === 1 && m.atMs >= month.startMs && m.atMs < month.endMs) per.set(m.modKey, (per.get(m.modKey) ?? 0) + 1);
+        }
+        const mod = [...per.entries()].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1))[0]?.[0];
+        if (mod) out.push({ modKey: mod, atMs: month.endMs });
+    }
+    return out;
+}
+
+/** Months already read from the store by this process: a closed month never changes again. */
+const namedMonths = new Map<string, readonly string[]>();
+
+/**
+ * Who each closed month's highlights name, for "Player of the Month": the first of every category,
+ * the ones the Rooms page and Discord show, not the five of the full lists.
+ *
+ * <p>A month is worked out ONCE, a day after it ends (a late confirmation can still rate one of its
+ * matches), and kept in kv: it reads the whole history, and a medal must not depend on a later
+ * recount of an old month. Lazily imported for the reason {@link loadPosition} gives.</p>
+ */
+export async function loadHighlightMonths(ctx: AppContext, nowMs: number): Promise<NamedMonth[]> {
+    const out: NamedMonth[] = [];
+    try {
+        const { highlightsFor, monthBounds, monthOf, previousMonth, namedIn } = await import('../stats/highlights');
+        const first = await ctx.db.prepare(`SELECT MIN(created_at) AS at FROM matches WHERE rated = 1`)
+            .bind().first<{ at: string | null }>();
+        const firstMs = sqliteTimestampToMs(first?.at ?? null);
+        if (firstMs === null) return out;
+        const oldest = monthOf(firstMs);
+        for (let month = previousMonth(monthOf(nowMs - HIGHLIGHT_SETTLE_MS)); month >= oldest; month = previousMonth(month)) {
+            const { startMs, endMs } = monthBounds(month);
+            let users = namedMonths.get(month);
+            if (!users) {
+                const key = `highlights:named:${month}`;
+                const stored = await ctx.kv.get(key);
+                users = stored !== null ? JSON.parse(stored) as string[] : namedIn(await highlightsFor(ctx, month, nowMs));
+                if (stored === null) await ctx.kv.put(key, JSON.stringify(users));
+                namedMonths.set(month, users);
+            }
+            out.push({ startMs, endMs, users });
+        }
+    } catch { /* no highlights known: no medal for them this time */ }
+    return out.reverse();
 }
 
 /**
@@ -203,9 +348,10 @@ export async function achievementsEpochMs(db: Db): Promise<number> {
     return epochMs ?? 0;
 }
 
-/** For tests: forget the cached epoch. */
+/** For tests: forget the cached epoch and the months read. */
 export function resetAchievementsEpochForTests(): void {
     epochMs = undefined;
+    namedMonths.clear();
 }
 
 /**
@@ -251,7 +397,7 @@ export async function evaluateAndAward(
 ): Promise<{ awarded: Awarded[]; progress: Map<string, ModProgress> }> {
     const nowMs = opts.nowMs ?? Date.now();
     const position = opts.withPosition === false ? undefined : await loadPosition(ctx, userId);
-    const input = await loadEvalInput(ctx.db, userId, nowMs, position);
+    const input = await loadEvalInput(ctx.db, userId, nowMs, position, await loadHighlightMonths(ctx, nowMs));
     const progress = evaluate(input);
     const awarded = await awardNew(ctx.db, userId, progress, {
         bornSeen: opts.bornSeen, epochMs: await achievementsEpochMs(ctx.db),

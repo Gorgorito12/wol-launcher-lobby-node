@@ -1415,7 +1415,42 @@ The row stays with `revoked_at`, so it is not given again.
 **The limits** (constants in `src/achievements/rules.ts`): a match counts if it came from a launcher
 room, lasted 3 minutes and everybody in it was in the room; at most 3 wins a day against the same
 side count; a rated win the ELO discounted below half earns nothing; ages and the podium need a
-table of 10 or more; Champion and Organiser need a tournament with 3 games played.
+table of 10 or more; Champion, Organiser, In the Bracket and Finalist need a tournament with 3
+games played.
+
+**The catalogue (2026-12-21):** Wars of Liberty 97 achievements / 101 medals, The Asian Dynasties
+57 / 61, every other mod 55 / 59 ("Promotion" is five medals). Design 121 drew 36 / 40 and 37 / 41;
+long goals, quick match, tournament play, the continents and eight historical wars of Wars of
+Liberty, and the nine platinum **feats** came on 2026-11-26, and 29 more for Wars of Liberty alone on
+2026-12-21: eight more wars and "Historian", room rules, rivalries, and medals about months, maps,
+tournaments and the monthly highlights. "Living Legend" asks 75 there (it was 54); whoever already
+holds it keeps it.
+
+**How three of them are judged:**
+- *Welcome Party* counts competitive matches in which the rival was playing one of his own placement
+  matches (his first 10 on the 1v1 ladder, 5 in teams).
+- *Flawless* asks a title with every round played: no bye, walkover or disqualification. In a
+  knock-out of one game a round no champion has lost, so "without losing" would be Champion again.
+- *Player of the Month* reads the highlights of closed months (the first of each category and the
+  winners of the biggest upset), a day after the month ends, and keeps each month's names in kv
+  (`highlights:named:YYYY-MM`). To judge a month again, delete its key and restart.
+
+**Before deploying, look at the best 1v1 rating:** "Grandmaster" asks 1900
+(`src/achievements/catalog.ts`, `grandmaster`). If nobody is anywhere near it, lower that one
+number (1850) rather than ship a medal nobody can earn. The other feats scale from medals players
+already hold (1v1 and team wins x2, 250 wins, 3 tournaments, the first place of a table of 10, ten
+competitive 1v1 wins in a row, 100 wins with one civilization, and "Living Legend": three in four of
+the game's other medals, counting the stored ones). A quick match is one whose room the queue opened
+(`lobbies.matchmaking_match_id`).
+
+**After deploying the medals of 2026-11-26 or 2026-12-21** run `npm run admin -- achievements:backfill`
+(a dry run: read what it would give), then the same with `--apply`. It is what the next paragraph
+explains, and it also works out the highlights of every past month once, so no player waits for it.
+
+**Adding a medal later:** an addition is an edit to `catalog.ts`, but the history after the
+migration epoch is NOT born seen, so every player whose past matches already satisfy the new medal
+would be told about it on his next match. Run `achievements:backfill --apply` right after deploying
+the change: it writes them all as seen first.
 
 **One fix that came with it:** disqualifying a finalist settled the final but never finished the
 tournament (it stayed `running` with its champion known). The disqualify route now finishes it.

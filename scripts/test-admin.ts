@@ -641,7 +641,9 @@ async function main(): Promise<void> {
         const ranks = await ladderRanks(ctx, ['u-a', 'u-b'], 'default');
         check('a player in placement reads 0 (no position)', ranks.get('u-a') === 0 && ranks.get('u-b') === 0);
         for (let i = 0; i < 9; i++) {
-            await playRated(db, `p${i}`, i % 2 ? 'u-a' : 'u-c', i % 2 ? 'u-c' : 'u-a', `2026-08-0${(i % 8) + 2} 0${i}:00:00`);
+            // Recent, counted from today: the ladder leaves out whoever has not played for 60 days.
+            const played = new Date(Date.now() - (20 - i) * 86_400_000).toISOString().slice(0, 19).replace('T', ' ');
+            await playRated(db, `p${i}`, i % 2 ? 'u-a' : 'u-c', i % 2 ? 'u-c' : 'u-a', played);
         }
         const a = (await readRatings(db)).get('u-a')!;
         const size = await ladderSize(ctx, 'default');

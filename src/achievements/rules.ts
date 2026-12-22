@@ -31,6 +31,9 @@ export const MIN_LADDER_FOR_POSITION_MEDALS = 10;
 /** A tournament must have had at least this many games actually played to give Champion/Organiser. */
 export const TOURNAMENT_MIN_PLAYED = 3;
 
+/** A month's highlights are read a day after it ends: a late confirmation can still rate a match of it. */
+export const HIGHLIGHT_SETTLE_MS = 24 * 60 * 60 * 1000;
+
 /** The duration medals ignore matches decided without the game reaching its end on its own. */
 export const DURATION_UNTRUSTED_DECIDERS: ReadonlySet<string> = new Set(['abandon', 'founded', 'operator']);
 

@@ -287,6 +287,15 @@ export function withoutLeaders(h: Highlights): Omit<Highlights, 'leaders'> {
     return rest;
 }
 
+/** Everybody a month's highlights name: the first of each category, and the winners of its upset. */
+export function namedIn(h: Highlights): string[] {
+    const refs: Array<PlayerRef | null> = [
+        h.biggest_climb.default, h.biggest_climb.team, h.best_streak.default, h.best_streak.team,
+        h.most_matches, h.most_wins, h.best_win_rate, ...(h.biggest_upset?.winners ?? []),
+    ];
+    return [...new Set(refs.flatMap((r) => (r ? [r.user_id] : [])))];
+}
+
 /** This month and the last as `/stats/community` sends them: without their top lists. */
 export function forCommunity(
     pair: { current: Highlights; previous: Highlights } | null,

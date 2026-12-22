@@ -13,7 +13,7 @@
  * age held after his latest rated match — which is in some game.</p>
  */
 import {
-    allOf, catalogFor, civKey, mapKey, CIV_LISTS, MAP_LISTS, PROMOTION_TIERS, TAD_FAMILIES,
+    allOf, catalogFor, civKey, collectorGoal, mapKey, CIV_LISTS, MAP_LISTS, PROMOTION_TIERS, TAD_FAMILIES,
     type AchievementDef, type CivFamily, type Ladder,
 } from './catalog';
 import {
@@ -24,12 +24,16 @@ import { placementRequired } from '../elo/placement';
 import { ageFor } from '../elo/ages';
 import { STREAK_IDLE_CUTOFF_MS } from '../elo/streaks';
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 export interface OtherPlayer {
     userId: string;
     team: number | null;
     civ: string | null;
     result: number;
     ratingBefore: number | null;
+    /** This rated match was one of HIS placement matches on its ladder. */
+    inPlacement?: boolean;
 }
 
 /** One match of the player, from his side. */
@@ -53,6 +57,8 @@ export interface MatchRow {
     ratingBefore: number | null;
     ratingAfter: number | null;
     others: OtherPlayer[];
+    /** The room was opened by the quick-match queue (lobbies.matchmaking_match_id). */
+    quickMatch?: boolean;
 }
 
 export interface DatedEvent {
@@ -60,6 +66,17 @@ export interface DatedEvent {
     atMs: number;
     lobbyId?: string;
     tournamentId?: string;
+}
+
+/** A qualifying tournament he played a game in, dated by that game. */
+export interface TournamentRun extends DatedEvent {
+    /** The people in its bracket, not the slots: eight teams of three are 24. */
+    players?: number;
+    /** When it finished; absent while it is being played. */
+    finishedAtMs?: number;
+    won?: boolean;
+    /** Every round of his was a game that was played: no bye, walkover or disqualification. */
+    everyRoundPlayed?: boolean;
 }
 
 export interface LadderPosition {
@@ -80,8 +97,15 @@ export interface EvalInput {
     /** Finished tournaments he won / organised that qualify. */
     championOf: DatedEvent[];
     organiserOf: DatedEvent[];
+    /** Qualifying tournaments he played a game in, and those whose final he played. */
+    tournamentsPlayed?: TournamentRun[];
+    finalistOf?: DatedEvent[];
+    /** The closed months whose highlights name him, each in the game he played most that month. */
+    highlightOf?: DatedEvent[];
     /** His rated games on each ladder, from player_ratings (placement is about the ladder, not the game). */
     gamesPlayed: Record<Ladder, number>;
+    /** The medals already stored for him, not revoked, by game, as "id|tier" (for "Living Legend"). */
+    held?: Readonly<Record<string, readonly string[]>>;
     /** Where he stands right now, when known. Absent = not evaluated (the backfill of old rows). */
     position?: Partial<Record<Ladder, LadderPosition>>;
 }
@@ -119,7 +143,8 @@ export function modsOf(input: EvalInput): string[] {
         count.set(k, c);
     };
     for (const m of input.matches) bump(m.modKey, m.atMs, isCountable(m) ? 1 : 0);
-    for (const e of [...input.hostedRooms, ...input.championOf, ...input.organiserOf]) bump(e.modKey, e.atMs, 0);
+    for (const e of [...input.hostedRooms, ...input.championOf, ...input.organiserOf,
+        ...(input.tournamentsPlayed ?? []), ...(input.finalistOf ?? []), ...(input.highlightOf ?? [])]) bump(e.modKey, e.atMs, 0);
     return [...count.entries()]
         .sort((x, y) => y[1].n - x[1].n || y[1].last - x[1].last || (x[0] < y[0] ? -1 : 1))
         .map(([k]) => k);
@@ -130,6 +155,13 @@ function opponentsOf(m: MatchRow): OtherPlayer[] {
     const distinctTeams = new Set([m.team, ...m.others.map((o) => o.team)]);
     if (distinctTeams.size < 2) return m.others;
     return m.others.filter((o) => o.team !== m.team);
+}
+
+/** "1v1", "2v2", "3v3" when the match had two sides of the same size, else ''. */
+function formatOf(m: MatchRow): string {
+    const opp = opponentsOf(m).length;
+    const mine = 1 + m.others.length - opp;
+    return opp > 0 && opp === mine ? `${mine}v${opp}` : '';
 }
 
 function isTeamMatch(m: MatchRow): boolean {
@@ -189,6 +221,22 @@ class DistinctCounter {
     }
 }
 
+/** How many times each key came up, and the row that brought one of them to `goal`. */
+class PerKeyCounter {
+    readonly per = new Map<string, number>();
+    best = 0;
+    at: Earned | null = null;
+    private readonly goal: number;
+    constructor(goal: number) { this.goal = goal; }
+    add(key: string, m: MatchRow): void {
+        if (!key) return;
+        const n = (this.per.get(key) ?? 0) + 1;
+        this.per.set(key, n);
+        this.best = Math.max(this.best, n);
+        if (this.at === null && n >= this.goal) this.at = { tier: 0, atMs: m.atMs, matchId: m.matchId };
+    }
+}
+
 /**
  * The progress of every medal of every game the player has played, plus the game his current
  * ladder places belong to.
@@ -234,6 +282,57 @@ function evaluateMod(
     const progress: ModProgress = new Map();
     for (const def of allOf(modKey)) {
         progress.set(def.id, itemFor(def));
+    }
+    // The medals about other medals, each kind after the ones it may count: "Historian", then
+    // "Polymath", then "Living Legend". They count what is earned now or was stored before (a medal
+    // is never lost, so one the history no longer satisfies still counts), and never themselves.
+    const groups = catalogFor(modKey);
+    const holds = (id: string): Earned | null | undefined => {
+        const now = progress.get(id)?.earned[0];
+        if (now) return now;
+        return (input.held?.[modKey] ?? []).some((k) => k.startsWith(`${id}|`)) ? null : undefined;
+    };
+    /** Dated by the last thing it needed; by now when one of them is only a stored row. */
+    const completed = (def: AchievementDef, parts: ReadonlyArray<Earned | null | undefined>) => {
+        const have = parts.filter((p) => p !== undefined);
+        const done = have.length === parts.length && parts.length > 0;
+        const last = have.includes(null) ? null : [...have as Earned[]].sort((x, y) => y.atMs - x.atMs)[0];
+        progress.set(def.id, {
+            def,
+            earned: done ? [last ? { ...last, tier: 0 } : { tier: 0, atMs: input.nowMs }] : [],
+            ...goalOf(have.length, parts.length),
+        });
+    };
+    for (const g of groups) {
+        for (const def of g.items) {
+            if (def.rule.kind === 'whole_group') completed(def, g.items.filter((i) => i.id !== def.id).map((i) => holds(i.id)));
+        }
+    }
+    for (const g of groups) {
+        for (const def of g.items) {
+            if (def.rule.kind !== 'every_group') continue;
+            // Its own group is the one this medal puts a medal in.
+            completed(def, groups.filter((x) => x.id !== g.id).map((x) => {
+                const held = x.items.map((i) => holds(i.id)).filter((e) => e !== undefined);
+                const dated = held.filter((e): e is Earned => e !== null).sort((p, q) => p.atMs - q.atMs);
+                return held.length === 0 ? undefined : dated[0] ?? null;
+            }));
+        }
+    }
+    for (const def of allOf(modKey)) {
+        if (def.rule.kind !== 'collector') continue;
+        const have = new Set<string>(input.held?.[modKey] ?? []);
+        for (const item of progress.values()) {
+            if (item.def.rule.kind === 'collector') continue;
+            for (const e of item.earned) have.add(`${item.def.id}|${e.tier}`);
+        }
+        for (const key of [...have]) if (key.startsWith(`${def.id}|`)) have.delete(key);
+        const goal = collectorGoal(modKey, def.rule.share);
+        progress.set(def.id, {
+            def,
+            earned: have.size >= goal ? [{ tier: 0, atMs: input.nowMs }] : [],
+            ...goalOf(have.size, goal),
+        });
     }
     return progress;
 
@@ -283,6 +382,114 @@ function evaluateMod(
                 const m = rows.find((x) => x.rated === 1 && x.ratingMode === r.ladder
                     && ordinals.get(x.matchId) === required);
                 return { def, earned: m ? [{ tier: 0, atMs: m.atMs, matchId: m.matchId }] : [] };
+            }
+            case 'rated_win_streak': {
+                // Competitive matches of that ladder only: a casual match in between neither adds
+                // nor breaks the run, and a win the ELO or the per-rival cap discounted is skipped.
+                let run = 0;
+                let best = 0;
+                let last: number | null = null;
+                let at: Earned | null = null;
+                for (const m of rows) {
+                    if (m.rated !== 1 || m.ratingMode !== r.ladder || skippedWin(m)) continue;
+                    if (last !== null && m.atMs - last > STREAK_IDLE_CUTOFF_MS) run = 0;
+                    run = isWin(m) ? run + 1 : 0;
+                    last = m.atMs;
+                    best = Math.max(best, run);
+                    if (at === null && run >= r.goal) at = { tier: 0, atMs: m.atMs, matchId: m.matchId };
+                }
+                return { def, earned: once(at), ...goalOf(best, r.goal) };
+            }
+            case 'whole_group':
+            case 'every_group':
+            case 'collector':
+                return { def, earned: [] }; // decided after every other medal, above
+            case 'day_played': {
+                const c = new PerKeyCounter(r.goal);
+                for (const m of rows) c.add(utcDay(m.atMs), m);
+                return { def, earned: once(c.at), ...goalOf(c.best, r.goal) };
+            }
+            case 'distinct_months_played': {
+                const c = new DistinctCounter(r.goal);
+                for (const m of rows) c.add(utcDay(m.atMs).slice(0, 7), m);
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
+            }
+            case 'distinct_maps_won': {
+                const c = new DistinctCounter(r.goal);
+                for (const m of wins) c.add(mapKey(m.mapName), m);
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
+            }
+            case 'same_map_wins': {
+                const c = new PerKeyCounter(r.goal);
+                for (const m of wins) c.add(mapKey(m.mapName), m);
+                return { def, earned: once(c.at), ...goalOf(c.best, r.goal) };
+            }
+            case 'same_opponent_played': {
+                const c = new PerKeyCounter(r.goal);
+                for (const m of rows) for (const o of opponentsOf(m)) c.add(o.userId, m);
+                return { def, earned: once(c.at), ...goalOf(c.best, r.goal) };
+            }
+            case 'civs_with_wins': {
+                const per = new PerKeyCounter(r.wins);
+                const c = new DistinctCounter(r.goal);
+                for (const m of wins) {
+                    const k = civKey(m.civ);
+                    per.add(k, m);
+                    if ((per.per.get(k) ?? 0) >= r.wins) c.add(k, m);
+                }
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
+            }
+            case 'placement_opponents': {
+                const c = new DistinctCounter(r.goal);
+                for (const m of rows) {
+                    if (m.rated !== 1) continue;
+                    for (const o of opponentsOf(m)) if (o.inPlacement) c.add(o.userId, m);
+                }
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
+            }
+            case 'perfect_placement': {
+                // Placement is one run on the ladder, across the games: the medal belongs to the game
+                // that finished it, like Graduate. A win the ELO discounted is not a perfect one.
+                const required = placementRequired(r.ladder);
+                const first = input.matches.filter((m) => m.rated === 1 && m.ratingMode === r.ladder).slice(0, required);
+                const last = first[required - 1];
+                const perfect = !!last && last.modKey === modKey
+                    && first.every((m) => m.result >= WIN_AT && eloAllowsMedal(m.rated, m.eloFactor));
+                return { def, earned: perfect ? [{ tier: 0, atMs: last.atMs, matchId: last.matchId }] : [] };
+            }
+            case 'the_return': {
+                // Without playing ANYTHING, in any game: a casual match in between is playing.
+                let last: number | null = null;
+                let at: Earned | null = null;
+                for (const m of input.matches) {
+                    if (at === null && last !== null && m.modKey === modKey && m.rated === 1 && isWin(m)
+                        && m.atMs - last >= r.idleDays * DAY_MS) at = { tier: 0, atMs: m.atMs, matchId: m.matchId };
+                    last = m.atMs;
+                }
+                return { def, earned: once(at) };
+            }
+            case 'big_tournament': {
+                const t = (input.tournamentsPlayed ?? []).find((e) => e.modKey === modKey && (e.players ?? 0) >= r.players);
+                return { def, earned: t ? [{ tier: 0, atMs: t.atMs, tournamentId: t.tournamentId }] : [] };
+            }
+            case 'every_round_won':
+            case 'tournaments_in_a_row': {
+                // In the order they finished; one he played and did not win breaks the run.
+                const goal = r.kind === 'every_round_won' ? 1 : r.goal;
+                const done = (input.tournamentsPlayed ?? [])
+                    .filter((e) => e.modKey === modKey && e.finishedAtMs !== undefined)
+                    .sort((x, y) => x.finishedAtMs! - y.finishedAtMs!);
+                let run = 0;
+                let at: Earned | null = null;
+                for (const t of done) {
+                    run = t.won && (r.kind !== 'every_round_won' || t.everyRoundPlayed) ? run + 1 : 0;
+                    if (at === null && run >= goal) at = { tier: 0, atMs: t.finishedAtMs!, tournamentId: t.tournamentId };
+                }
+                return { def, earned: once(at) };
+            }
+            case 'month_highlight': {
+                const e = (input.highlightOf ?? []).find((x) => x.modKey === modKey);
+                return { def, earned: e ? [{ tier: 0, atMs: e.atMs }] : [] };
             }
             case 'win_streak': {
                 let run = 0;
@@ -336,11 +543,12 @@ function evaluateMod(
                 return { def, earned, tierNow: tier };
             }
             case 'on_top': {
+                const places = r.places ?? 3;
                 let top = false;
                 for (const ladder of ['default', 'team'] as const) {
                     if (positionMod[ladder] !== modKey) continue;
                     const p = input.position?.[ladder];
-                    if (p && p.rank >= 1 && p.rank <= 3 && p.size >= MIN_LADDER_FOR_POSITION_MEDALS) top = true;
+                    if (p && p.rank >= 1 && p.rank <= places && p.size >= MIN_LADDER_FOR_POSITION_MEDALS) top = true;
                 }
                 return { def, earned: top ? [{ tier: 0, atMs: input.nowMs }] : [] };
             }
@@ -441,11 +649,58 @@ function evaluateMod(
                     ...goalOf(mine.length, r.goal),
                 };
             }
+            case 'distinct_days_played': {
+                const c = new DistinctCounter(r.goal);
+                for (const m of rows) c.add(utcDay(m.atMs), m);
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
+            }
+            case 'revenge': {
+                // Who won the last 1v1 against each rival; a counted win right after a loss to him.
+                const lastLost = new Map<string, boolean>();
+                let at: Earned | null = null;
+                for (const m of rows) {
+                    const opp = opponentsOf(m);
+                    if (m.others.length !== 1 || opp.length !== 1) continue;
+                    const rival = opp[0]!.userId;
+                    if (at === null && isWin(m) && lastLost.get(rival) === true) {
+                        at = { tier: 0, atMs: m.atMs, matchId: m.matchId };
+                    }
+                    if (m.result >= WIN_AT) lastLost.set(rival, false);
+                    else if (m.result <= LOSS_AT) lastLost.set(rival, true);
+                }
+                return { def, earned: once(at) };
+            }
+            case 'formats_won': {
+                const c = new DistinctCounter(r.formats.length, r.formats);
+                for (const m of wins) c.add(formatOf(m), m);
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.formats.length) };
+            }
+            case 'quick_wins': {
+                const c = new Counter(r.goal);
+                for (const m of wins) if (m.quickMatch) c.add(m);
+                return { def, earned: once(c.at), ...goalOf(c.n, r.goal) };
+            }
+            case 'civ_set_wins': {
+                const c = new DistinctCounter(r.civs.length, r.civs);
+                for (const m of wins) c.add(civKey(m.civ), m);
+                return { def, earned: once(c.at), ...goalOf(c.seen.size, r.civs.length) };
+            }
+            case 'tournament_played':
+            case 'finalist':
             case 'champion':
             case 'organiser': {
-                const list = (r.kind === 'champion' ? input.championOf : input.organiserOf).filter((e) => e.modKey === modKey);
-                const first = list[0];
-                return { def, earned: first ? [{ tier: 0, atMs: first.atMs, tournamentId: first.tournamentId }] : [] };
+                const source = r.kind === 'champion' ? input.championOf
+                    : r.kind === 'organiser' ? input.organiserOf
+                        : r.kind === 'finalist' ? input.finalistOf ?? []
+                            : input.tournamentsPlayed ?? [];
+                const list = source.filter((e) => e.modKey === modKey);
+                const goal = r.kind === 'champion' || r.kind === 'organiser' ? r.goal ?? 1 : 1;
+                const hit = list[goal - 1];
+                return {
+                    def,
+                    earned: hit ? [{ tier: 0, atMs: hit.atMs, tournamentId: hit.tournamentId }] : [],
+                    ...goalOf(list.length, goal),
+                };
             }
         }
     }
