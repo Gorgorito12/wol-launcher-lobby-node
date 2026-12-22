@@ -47,6 +47,7 @@ import { requireAuth, requireTournamentOwner, requireTournamentManager } from '.
 import { ipRateLimit, userRateLimit, Limits } from '../middleware/rateLimit';
 import { createLobby } from '../lobbies/create';
 import { isRankedMod } from '../elo/ratability';
+import { effectiveRatings, type EffectiveRating } from '../elo/ladder';
 import type { AppContext } from '../context';
 
 import {
@@ -1139,14 +1140,21 @@ async function buildDetail(ctx: AppContext, id: string): Promise<unknown> {
 
     // Every player's place on the tournament's ladder (1v1, or the team ladder for a 2v2/3v3), so
     // the launcher can draw the same badge it draws everywhere else. 0 means not on the ladder yet
-    // (being placed): sent as nothing, so no badge gives away a placement number.
+    // (being placed): sent as nothing, so no badge gives away a placement number. The rating goes
+    // with the place because the badge is cut by ELO; whoever has a place has a public rating.
     const teamLadder = t.format !== '1v1';
     const everyone = [...rosters.values()].flat().map((m) => m.user_id);
     const ranks = await ladderRanks(ctx, everyone, teamLadder ? 'team' : 'default');
+    const ratings = await effectiveRatings(ctx.db, everyone, teamLadder ? 'team' : 'default')
+        .catch(() => new Map<string, EffectiveRating>());
     const withRank = (m: store.RosterMember) => {
         const rank = ranks.get(m.user_id) ?? 0;
         return rank > 0
-            ? { ...m, [teamLadder ? 'ladder_rank_team' : 'ladder_rank']: rank }
+            ? {
+                ...m,
+                [teamLadder ? 'ladder_rank_team' : 'ladder_rank']: rank,
+                ladder_rating: ratings.get(m.user_id)?.rating,
+            }
             : m;
     };
     const owner = await ctx.db.prepare(

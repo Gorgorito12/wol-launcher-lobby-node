@@ -122,6 +122,12 @@ export const JOINS_PER_MINUTE = 10;
 export const CHALLENGES_PER_MINUTE = 6;
 const SEARCHERS_DEBOUNCE_MS = 400;
 
+/** Whether everybody may see this player's number: placed, public, and with a match behind it (the
+ * 1500 of somebody who never played a rated match is nobody's ELO). */
+function ratingShown(p: { userId: string; placing: boolean; profile: MmProfile }): boolean {
+    return !p.placing && (p.profile.gamesPlayed ?? 0) > 0 && !isRatingPrivate(p.userId);
+}
+
 export class Matchmaker {
     private tickets = new Map<string, LiveTicket>(); // by userId
     private proposals = new Map<string, Proposal>();
@@ -151,7 +157,7 @@ export class Matchmaker {
                 avatar_url: t.profile.avatarUrl,
                 ...(t.profile.ladderRank !== undefined ? { ladder_rank: t.profile.ladderRank } : {}),
                 ...(t.profile.badgeMode ? { badge_mode: t.profile.badgeMode } : {}),
-                ...(t.placing || isRatingPrivate(t.userId) ? {} : { rating: Math.round(t.rating) }),
+                ...(ratingShown(t) ? { rating: Math.round(t.rating) } : {}),
                 games_played: t.profile.gamesPlayed,
                 in_placement: t.placing,
                 mod_id: t.modId,
@@ -413,7 +419,7 @@ export class Matchmaker {
                     avatar_url: other.profile.avatarUrl,
                     ...(other.profile.ladderRank !== undefined ? { ladder_rank: other.profile.ladderRank } : {}),
                     ...(other.profile.badgeMode ? { badge_mode: other.profile.badgeMode } : {}),
-                    ...(other.placing || isRatingPrivate(other.userId) ? {} : { rating: Math.round(other.rating) }),
+                    ...(ratingShown(other) ? { rating: Math.round(other.rating) } : {}),
                     games_played: other.profile.gamesPlayed,
                     in_placement: other.placing,
                 },

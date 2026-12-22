@@ -612,8 +612,7 @@ interface TopMapRow { map_name: string; n: number }
  * `rating_mode` means a row written before migration 0010, all of which were 1v1.</p>
  *
  * <p>`rd` is grown to now (an inactive player's uncertainty keeps rising), and `inactive` says
- * whether the player has gone thirty days without a rated match on this ladder. He keeps his
- * place.</p>
+ * whether the player has gone too long without a rated match on this ladder.</p>
  */
 async function ladder(
     ctx: AppContext,
@@ -701,7 +700,7 @@ async function ladder(
             ...(mode === 'team'
                 ? { ladder_rank: other.get(r.id) }
                 : { ladder_rank_team: other.get(r.id) }),
-            inactive: isInactive(lastMs, now),
+            inactive: isInactive(lastMs, now, mode),
             last_rated_at: r.last_rated_at ? normaliseSqliteTimestamp(r.last_rated_at) : null,
             streak: streaks.get(r.id) ?? 0,
             rating_peak: peaks.get(r.id)?.peak ?? null,
@@ -776,32 +775,6 @@ async function cachedHighlights(nowMs: number): Promise<{ current: Highlights; p
         ]);
         highlightsCache = { at: nowMs, current, payload: { current: cur, previous: prev } };
         return highlightsCache.payload;
-    } catch {
-        return null;
-    }
-}
-
-/**
- * The rating of whoever stands at a 1-based place on a ladder, by the list's own WHERE and order,
- * or null when the place is empty or the read fails. What "N points to the next badge" is measured
- * against (src/stats/standing.ts).
- */
-export async function ladderRatingAt(
-    ctx: AppContext,
-    mode: 'default' | 'team',
-    position: number,
-): Promise<number | null> {
-    if (!(position >= 1)) return null;
-    try {
-        const row = await ctx.db.prepare(
-            `SELECT e.rating AS rating
-             FROM player_ratings e
-             JOIN users u ON u.id = e.user_id
-             ${LADDER_WHERE}
-             ORDER BY ${LADDER_ORDER_BY}
-             LIMIT 1 OFFSET ?`,
-        ).bind(...ladderBinds(mode), position - 1).first<{ rating: number }>();
-        return row?.rating ?? null;
     } catch {
         return null;
     }

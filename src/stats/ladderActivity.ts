@@ -18,7 +18,7 @@ export interface LadderActivity {
     daysTeam: number;
 }
 
-const DEFAULTS: LadderActivity = { hide: true, days: 30, daysTeam: 30 };
+const DEFAULTS: LadderActivity = { hide: true, days: 60, daysTeam: 60 };
 let current: LadderActivity = { ...DEFAULTS };
 
 /** Called once at startup from the config (src/index.ts). */

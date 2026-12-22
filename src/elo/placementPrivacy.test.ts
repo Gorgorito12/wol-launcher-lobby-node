@@ -64,6 +64,21 @@ test('THE ONE THAT MATTERS: a placing player\'s rating never reaches another pla
     }
 });
 
+test('somebody with no rated match shows no ELO either: 1500 is where everybody starts', () => {
+    const fresh = { rating: 1500, rd: 500, gamesPlayed: 0, ratingTeam: 1500, rdTeam: 500, gamesPlayedTeam: 0 };
+    for (const k of ['rating', 'rd', 'ratingTeam', 'rdTeam'])
+        assert.ok(!keysOf(memberFor('rodney', fresh, 'ana')).includes(k), k);
+    assert.equal(memberFor('rodney', fresh, 'rodney').rating, 1500, 'his own launcher keeps it');
+    const host = publicRatingsFor('rodney', { rating: 1500, rd: 500, games_played: 0 });
+    assert.deepEqual(keysOf(host), ['games_played'], 'the progress still says why');
+    assert.equal(presenceFor({ userId: 'rodney', rating: 1500, rd: 500, ratingTeam: 1500, rdTeam: 500,
+        gamesPlayed: 0, gamesPlayedTeam: 0 }).rating, null);
+    // The tenth match shows it, and an unknown count hides nothing.
+    assert.equal(ratingHiddenFrom('ana', 'rodney', 9, 'default'), true);
+    assert.equal(ratingHiddenFrom('ana', 'rodney', 10, 'default'), false);
+    assert.equal(ratingHiddenFrom('ana', 'rodney', undefined, 'default'), false);
+});
+
 test('the owner always keeps his own number', () => {
     const pedroMember = { rating: 1380, rd: 210, gamesPlayed: 3 };
     assert.equal(memberFor('pedro', pedroMember, 'pedro').rating, 1380);
@@ -129,10 +144,6 @@ test('unknown matches played hides nothing, as before', () => {
     const [entry] = participantsFor([{ user_id: 'ghost', rating_before: null, rating_after: null }], 'default', 'ana', games);
     assert.ok(!keysOf(entry!).includes('in_placement'));
     assert.equal(entry!.placement_required, 10);
-});
-
-test('nobody with no rated match is "placing": an unplayed 1500 is everyone\'s, and shown', () => {
-    assert.equal(ratingHiddenFrom('ana', 'newbie', 0, 'default'), false);
 });
 
 test('no viewer means everybody but the owner: a shared payload hides him from all', () => {

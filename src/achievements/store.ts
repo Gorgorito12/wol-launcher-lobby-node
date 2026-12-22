@@ -179,7 +179,10 @@ export async function loadPosition(ctx: AppContext, userId: string): Promise<Par
             const ranks = await ladderRanks(ctx, [userId], mode);
             const rank = ranks.get(userId);
             if (rank === undefined) continue;
-            out[mode] = { rank, size: await ladderSize(ctx, mode) };
+            const r = await ctx.db.prepare(`SELECT rating FROM player_ratings WHERE user_id = ? AND mode = ?`)
+                .bind(userId, mode).first<{ rating: number }>();
+            if (!r) continue;
+            out[mode] = { rank, size: await ladderSize(ctx, mode), rating: r.rating };
         } catch { /* no place known: no position medal this time */ }
     }
     return out;

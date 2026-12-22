@@ -11,11 +11,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { configureLadderActivity, isOffTable, resetLadderActivityForTests } from './ladderActivity';
 import {
     MIN_DECIDED, LADDER_ORDER_BY, LADDER_WHERE, compareLadder, ladderBinds, ladderRankSql,
 } from './rest';
 import {
-    INACTIVE_AFTER_MS, isInactive, isInPlacement, isRanked, orderPlacement, PLACEMENT_REQUIRED,
+    isInactive, isInPlacement, isRanked, orderPlacement, PLACEMENT_REQUIRED,
     placementRequired,
 } from '../elo/placement';
 
@@ -61,8 +62,8 @@ test('the ladder and its size ask the same question, bound mode, requirement, th
     // binds are the mode, the requirement, then the activity rule's switch and its days.
     assert.match(LADDER_WHERE, /last_rated_at/);
     assert.equal((LADDER_WHERE.match(/\?/g) ?? []).length, ladderBinds('default').length);
-    assert.deepEqual(ladderBinds('default'), ['default', 10, 1, '-30 days']);
-    assert.deepEqual(ladderBinds('team'), ['team', 5, 1, '-30 days']);
+    assert.deepEqual(ladderBinds('default'), ['default', 10, 1, '-60 days']);
+    assert.deepEqual(ladderBinds('team'), ['team', 5, 1, '-60 days']);
 });
 
 test("the room's position and the table's are the same query", () => {
@@ -81,12 +82,29 @@ test('ties are broken by user id, the same way in JS and in SQL', () => {
     assert.deepEqual([a, b, c].sort(compareLadder).map((r) => r.user_id), ['z', 'a', 'b']);
 });
 
-test('inactive: thirty days without a rated match, to the second', () => {
+test('inactive: the days the table hides after, to the second', () => {
     const now = Date.UTC(2026, 9, 3, 12);
-    assert.equal(isInactive(now - INACTIVE_AFTER_MS, now), false, 'exactly 30 days is still active');
-    assert.equal(isInactive(now - INACTIVE_AFTER_MS - 1000, now), true);
-    assert.equal(isInactive(now - INACTIVE_AFTER_MS + 1000, now), false);
-    assert.equal(isInactive(null, now), false, 'unknown is not inactive');
+    const limit = 60 * 24 * 60 * 60 * 1000;
+    for (const mode of ['default', 'team'] as const) {
+        assert.equal(isInactive(now - limit, now, mode), false, 'exactly 60 days is still active');
+        assert.equal(isInactive(now - limit - 1000, now, mode), true);
+        assert.equal(isInactive(now - limit + 1000, now, mode), false);
+        assert.equal(isInactive(null, now, mode), false, 'unknown is not inactive');
+    }
+});
+
+test('the "inactive" mark and the table never disagree, whatever the setting', () => {
+    configureLadderActivity({ days: 90, daysTeam: 20 });
+    try {
+        const now = Date.UTC(2026, 9, 3, 12);
+        for (const mode of ['default', 'team'] as const)
+            for (const days of [10, 19, 21, 45, 61, 89, 91, 200]) {
+                const last = now - days * 24 * 60 * 60 * 1000;
+                assert.equal(isInactive(last, now, mode), isOffTable(last, now, mode), `${mode}, ${days} days`);
+            }
+    } finally {
+        resetLadderActivityForTests();
+    }
 });
 
 test('placement rows: most matches first, then by name, then by id', () => {

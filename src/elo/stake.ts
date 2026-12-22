@@ -15,13 +15,14 @@
  *
  * <p><b>Privacy: a stake gives the rival's rating back</b> (the ratio of the two figures is the
  * expected score). So a viewer gets no figures while ANY other player of the match — rival or
- * teammate — is hidden from him (`ratingHiddenFrom`: being placed, or a private rating; private
- * named first, as `roomOdds` does). The one placing or private himself still sees HIS figures
+ * teammate — is hidden from him (being placed, or a private rating; private named first, as
+ * `roomOdds` does). Somebody with NO rated match hides nothing here: his number is the 1500
+ * everybody starts from, so the stake gives nothing back. The one placing or private himself still sees HIS figures
  * when everybody else is public: they depend only on his own rating and public ones. Pure; pinned
  * by stake.test.ts, where the refusals are the point.</p>
  */
 import { rateOutcome, type OutcomeInput } from './outcome';
-import { ratingHiddenFrom } from './placementPrivacy';
+import { isInPlacement } from './placement';
 import { isRatingPrivate } from './ratingPrivacy';
 import type { RatingMode } from './glicko2';
 
@@ -72,7 +73,7 @@ export function stakeHiddenFrom(
 ): StakeHiddenReason | null {
     const others = players.filter((p) => p.id !== viewerId);
     if (others.some((p) => isRatingPrivate(p.id))) return 'private';
-    if (others.some((p) => ratingHiddenFrom(viewerId, p.id, p.gamesPlayed, mode))) return 'placement';
+    if (others.some((p) => typeof p.gamesPlayed === 'number' && isInPlacement(p.gamesPlayed, mode))) return 'placement';
     return null;
 }
 

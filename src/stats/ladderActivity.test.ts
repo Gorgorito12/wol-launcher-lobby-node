@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Db } from '../db';
 import type { AppContext } from '../context';
-import { ladderRanks, ladderSize, inactiveHiddenCount, ladderRatingAt } from './rest';
+import { ladderRanks, ladderSize, inactiveHiddenCount } from './rest';
 import { configureLadderActivity, resetLadderActivityForTests, isOffTable } from './ladderActivity';
 import { hasTeamPlace } from '../users/badgeMode';
 
@@ -18,7 +18,7 @@ function freshCtx(): AppContext {
     const raw = db.raw();
     const rows: Array<[string, number, number]> = [
         // id, rating, days since the last rated match
-        ['active1', 1700, 1], ['active2', 1600, 10], ['idle', 1650, 45], ['active3', 1500, 29],
+        ['active1', 1700, 1], ['active2', 1600, 10], ['idle', 1650, 75], ['active3', 1500, 59],
     ];
     for (const [id, rating, days] of rows) {
         raw.prepare(`INSERT INTO users (id, discord_id, discord_username, display_name) VALUES (?, ?, ?, ?)`)
@@ -31,7 +31,7 @@ function freshCtx(): AppContext {
     // A team player placed and idle, for the team-badge selector.
     raw.prepare(
         `INSERT INTO player_ratings (user_id, mode, rating, rd, games_played, last_rated_at)
-         VALUES ('idle', 'team', 1550, 60, 8, datetime('now', '-60 days'))`,
+         VALUES ('idle', 'team', 1550, 60, 8, datetime('now', '-75 days'))`,
     ).run();
     return { db } as unknown as AppContext;
 }
@@ -46,7 +46,6 @@ test('THE ONE THAT MATTERS: an inactive player is absent from the table, never t
     assert.equal(ranks.has('idle'), false);
     assert.equal(await ladderSize(ctx, 'default'), 3);
     assert.equal(await inactiveHiddenCount(ctx, 'default'), 1);
-    assert.equal(await ladderRatingAt(ctx, 'default', 2), 1600);
     // The team-badge selector asks the same question as the team table.
     assert.equal(await hasTeamPlace(ctx, 'idle'), false);
 });
@@ -65,7 +64,7 @@ test('the kill switch brings everybody back at once', async () => {
 });
 
 test('the days are a setting, per ladder', async () => {
-    configureLadderActivity({ days: 60 });
+    configureLadderActivity({ days: 90 });
     try {
         const ctx = freshCtx();
         assert.equal((await ladderRanks(ctx, ['idle'], 'default')).get('idle'), 2);
@@ -94,7 +93,7 @@ test('off the table is decided on the same days', () => {
     resetLadderActivityForTests();
     const now = Date.now();
     const day = 24 * 60 * 60 * 1000;
-    assert.equal(isOffTable(now - 31 * day, now, 'default'), true);
-    assert.equal(isOffTable(now - 29 * day, now, 'default'), false);
+    assert.equal(isOffTable(now - 61 * day, now, 'default'), true);
+    assert.equal(isOffTable(now - 59 * day, now, 'default'), false);
     assert.equal(isOffTable(null, now, 'default'), false);
 });

@@ -320,8 +320,8 @@ export function loadConfig(): Config {
         newAccountShortMatchSeconds: intEnv('NEW_ACCOUNT_SHORT_MATCH_SECONDS', 600),
         // The public table lists active players only (src/stats/ladderActivity.ts).
         ladderHideInactive: strEnv('LADDER_HIDE_INACTIVE', 'true').toLowerCase() !== 'false',
-        ladderInactiveDays: intEnv('LADDER_INACTIVE_DAYS', 30),
-        ladderInactiveDaysTeam: intEnv('LADDER_INACTIVE_DAYS_TEAM', 30),
+        ladderInactiveDays: intEnv('LADDER_INACTIVE_DAYS', 60),
+        ladderInactiveDaysTeam: intEnv('LADDER_INACTIVE_DAYS_TEAM', 60),
         alertFarmStreak: intEnv('ALERT_FARM_STREAK', 5),
         alertShortMatches: intEnv('ALERT_SHORT_MATCHES', 3),
         alertShortWindowDays: intEnv('ALERT_SHORT_WINDOW_DAYS', 7),

@@ -166,23 +166,28 @@ test('Giant Slayer: beating someone 200 above, never in placement', () => {
 
 test('Promotion and On Top need a table of ten', () => {
     const rows = [rated(1)];
-    const small = evaluate(input(rows, { position: { default: { rank: 1, size: 4 } } }));
+    const small = evaluate(input(rows, { position: { default: { rank: 1, size: 4, rating: 1850 } } }));
     assert.equal(small.get('wol')!.get('promotion')!.earned.length, 0);
     assert.ok(!earned(small, 'wol', 'on_top'));
-    const big = evaluate(input(rows, { position: { default: { rank: 1, size: 20 } } }));
+    const big = evaluate(input(rows, { position: { default: { rank: 1, size: 20, rating: 1850 } } }));
     assert.equal(big.get('wol')!.get('promotion')!.earned.length, 5);
     assert.ok(earned(big, 'wol', 'on_top'));
 });
 
 test('Promotion is cumulative: an industrial player holds colonial and fortress too', () => {
-    const r = evaluate(input([rated(1)], { position: { default: { rank: 8, size: 20 } } }));
+    const r = evaluate(input([rated(1)], { position: { default: { rank: 8, size: 20, rating: 1500 } } }));
     const tiers = r.get('wol')!.get('promotion')!.earned.map((e) => e.tier);
     assert.deepEqual(tiers, [1, 2, 3]);
 });
 
+test('Promotion follows the ELO, not the place: first with 1650 is Imperial, not Sovereign', () => {
+    const r = evaluate(input([rated(1)], { position: { default: { rank: 1, size: 20, rating: 1650 } } }));
+    assert.equal(r.get('wol')!.get('promotion')!.earned.length, 4);
+});
+
 test("a place on the ladder is credited to the game of the latest rated match", () => {
     const rows = [rated(1, { modKey: 'wol' }), rated(2, { modKey: TAD_KEY })];
-    const r = evaluate(input(rows, { position: { default: { rank: 1, size: 20 } } }));
+    const r = evaluate(input(rows, { position: { default: { rank: 1, size: 20, rating: 1850 } } }));
     assert.ok(earned(r, TAD_KEY, 'promotion'));
     assert.ok(!earned(r, 'wol', 'promotion'));
 });

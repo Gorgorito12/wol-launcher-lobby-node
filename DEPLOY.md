@@ -263,9 +263,9 @@ the restart. Older matches simply have no "why these points" line and use RD 0 i
 - **Tournament performance**: `performance` on each entrant of the tournament detail, once his run
   is over. Additive.
 - **The public table lists ACTIVE players only.** Settings: `LADDER_HIDE_INACTIVE` (default
-  `true`), `LADDER_INACTIVE_DAYS` (30), `LADDER_INACTIVE_DAYS_TEAM` (30). **The day this goes live
+  `true`), `LADDER_INACTIVE_DAYS` (60; 30 until 2026-12-21), `LADDER_INACTIVE_DAYS_TEAM` (the same). **The day this goes live
   every place and every badge shifts** (the table shrinks to the players with a rated match in the
-  last 30 days), and the badges of the inactive disappear. Release the launcher a day or two FIRST:
+  last 60 days), and the badges of the inactive disappear. Release the launcher a day or two FIRST:
   an older launcher still works, but it explains nothing (no "off the table" card, no hidden count).
   To undo it at once without a deploy: `LADDER_HIDE_INACTIVE=false` and restart.
 
@@ -1419,3 +1419,21 @@ table of 10 or more; Champion and Organiser need a tournament with 3 games playe
 
 **One fix that came with it:** disqualifying a finalist settled the final but never finished the
 tournament (it stayed `running` with its champion known). The disqualify route now finishes it.
+
+## Badges by ELO, 60 inactive days, no rating before placement (2026-12-21)
+
+Deploy the server first, then publish the launcher. No migration.
+
+**Before restarting, look at `.env`:** `LADDER_INACTIVE_DAYS=30` or `LADDER_INACTIVE_DAYS_TEAM=30`
+wins over the new default. Set them to 60 or delete the lines.
+
+- **Inactive after 60 days** on both ladders, for the table and for the label. Players away between
+  30 and 60 days come back on the restart, so places move.
+- **Ages by rating** (`src/elo/ages.ts`): 1800 / 1600 / 1400 / 1200. The same table is in the
+  launcher's `RankAges.cs`; change both together. Medals already given stay.
+- **`next_badge` is gone** from the standing: the launcher works it out from the cuts.
+- **A player with no rated match has no public rating** (`placementPrivacy.ts`): others get 0/10
+  and no number, launchers already installed included.
+- **Tournament entries carry `ladder_rating`** beside `ladder_rank`, which their badge needs.
+
+Launchers not yet updated keep drawing the old badges, by share of the table, until they update.

@@ -9,6 +9,9 @@
  * the progress ("in placement 3/10"), which is public, and the rating appears for everyone the
  * moment placement ends.</p>
  *
+ * <p><b>Nobody at all counts too (2026-12-21).</b> With no rated match the number is the 1500
+ * everybody starts from, and the rooms list printed it as an ELO he had earned.</p>
+ *
  * <p><b>Decided by the CURRENT state.</b> A player who finished placement shows his number
  * everywhere, his old placement matches included; a player still placing shows it nowhere but to
  * himself, old matches included. One rule, no per-match bookkeeping.</p>
@@ -29,13 +32,13 @@
  * documents. The launcher repeats this rule as a second layer (RatingDisplay.LookFor), so an
  * older server still shows nothing it should not.</p>
  */
-import { isInPlacement, placementRequired } from './placement';
+import { isInPlacement, isRanked, placementRequired } from './placement';
 import { isRatingPrivate } from './ratingPrivacy';
 import type { RatingMode } from './glicko2';
 
 /**
- * Whether a rating must be withheld from this viewer: he is not its owner, and its owner is still
- * being placed on that ladder. Unknown matches played (a lookup that failed) is NOT hidden — the
+ * Whether a rating must be withheld from this viewer: he is not its owner, and its owner has not
+ * finished placement on that ladder, whether he started it or not. Unknown matches played (a lookup that failed) is NOT hidden — the
  * rating beside it is unknown too, and nothing about it is invented either way.
  */
 export function ratingHiddenFrom(
@@ -50,7 +53,17 @@ export function ratingHiddenFrom(
     // what makes the switch reach rooms, presence, history and the rooms list.
     if (isRatingPrivate(ownerId)) return true;
     if (typeof gamesPlayed !== 'number' || !Number.isFinite(gamesPlayed)) return false;
-    return isInPlacement(gamesPlayed, mode);
+    return !isRanked(gamesPlayed, mode);
+}
+
+/**
+ * The same question about a number STORED with a match. With no rated match now (a ratings reset),
+ * an old match's figure is still one he played for, not the starting 1500, so it stays as it was.
+ */
+function storedHiddenFrom(
+    viewerId: string | null, ownerId: string, gamesPlayed: number | undefined, mode: RatingMode,
+): boolean {
+    return ratingHiddenFrom(viewerId, ownerId, gamesPlayed === 0 ? undefined : gamesPlayed, mode);
 }
 
 /** A copy of `obj` without `keys`. Never mutates: the caller's object is the room's live state. */
@@ -204,7 +217,7 @@ export function participantsFor<T extends StoredParticipant>(
     return list.map((p) => {
         const played = games.get(p.user_id)?.[mode];
         const placing = typeof played === 'number' && isInPlacement(played, mode);
-        const shown = ratingHiddenFrom(viewerId, p.user_id, played, mode)
+        const shown = storedHiddenFrom(viewerId, p.user_id, played, mode)
             ? without(p, ['rating_before', 'rating_after'])
             : p;
         return {
@@ -230,7 +243,7 @@ export function historyRowFor<T extends object>(
     games: CurrentGames,
 ): T {
     const played = games.get(subjectId)?.[mode];
-    return ratingHiddenFrom(viewerId, subjectId, played, mode)
+    return storedHiddenFrom(viewerId, subjectId, played, mode)
         ? without(row, ['rating_before', 'rating_after'])
         : row;
 }

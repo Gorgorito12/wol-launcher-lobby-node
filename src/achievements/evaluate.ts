@@ -66,6 +66,8 @@ export interface LadderPosition {
     /** 1-based place on the table; 0 or absent = not on it. */
     rank: number;
     size: number;
+    /** His rating on it, which is what decides the age. */
+    rating: number;
 }
 
 export interface EvalInput {
@@ -327,7 +329,7 @@ function evaluateMod(
                     if (positionMod[ladder] !== modKey) continue;
                     const p = input.position?.[ladder];
                     if (!p || !(p.rank >= 1) || p.size < MIN_LADDER_FOR_POSITION_MEDALS) continue;
-                    tier = Math.max(tier, PROMOTION_TIERS.indexOf(ageFor(p.rank, p.size)) + 1);
+                    tier = Math.max(tier, PROMOTION_TIERS.indexOf(ageFor(p.rating)) + 1);
                 }
                 const earned: Earned[] = [];
                 for (let t = 1; t <= tier; t++) earned.push({ tier: t, atMs: input.nowMs });

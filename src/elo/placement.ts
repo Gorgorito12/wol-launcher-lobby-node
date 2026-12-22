@@ -8,21 +8,20 @@
  * his very first match; placement is about where he is SHOWN, not about how he is rated — and
  * WHO sees it: until placement ends that number goes to him only (src/elo/placementPrivacy.ts).</p>
  *
- * <p><b>Inactivity.</b> Thirty days without a rated match on a ladder marks a player inactive on
- * it. He KEEPS his place: the flag is a label, not a sanction, and it goes with his next rated
- * match. His uncertainty has been growing meanwhile (src/elo/glicko2.ts, decayRd), which is what
+ * <p><b>Inactivity.</b> Too many days without a rated match on a ladder marks a player inactive on
+ * it, until his next one. The days are the table's own setting (src/stats/ladderActivity.ts): a
+ * second number here would call "inactive" somebody the table still lists. His uncertainty has been growing meanwhile (src/elo/glicko2.ts, decayRd), which is what
  * makes his first matches back move him more.</p>
  *
  * <p>Pure; the callers do the I/O.</p>
  */
 import type { RatingMode } from './glicko2';
+import { inactiveDays } from '../stats/ladderActivity';
 
 export const PLACEMENT_REQUIRED: Readonly<Record<RatingMode, number>> = Object.freeze({
     default: 10,
     team: 5,
 });
-
-export const INACTIVE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 
 export function placementRequired(mode: RatingMode): number {
     return PLACEMENT_REQUIRED[mode];
@@ -38,10 +37,13 @@ export function isInPlacement(gamesPlayed: number, mode: RatingMode): boolean {
     return gamesPlayed > 0 && gamesPlayed < placementRequired(mode);
 }
 
-/** Inactive: more than thirty days since the last rated match on this ladder. Unknown is not inactive. */
-export function isInactive(lastRatedAtMs: number | null, nowMs: number): boolean {
+/**
+ * Inactive: more than {@link inactiveDays} since the last rated match on this ladder. Unknown is
+ * not inactive.
+ */
+export function isInactive(lastRatedAtMs: number | null, nowMs: number, mode: RatingMode): boolean {
     if (lastRatedAtMs === null || !Number.isFinite(lastRatedAtMs)) return false;
-    return nowMs - lastRatedAtMs > INACTIVE_AFTER_MS;
+    return nowMs - lastRatedAtMs > inactiveDays(mode) * 24 * 60 * 60 * 1000;
 }
 
 export interface PlacementOrderRow {
