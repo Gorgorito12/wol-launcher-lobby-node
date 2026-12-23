@@ -291,6 +291,8 @@ class LobbyRoom {
         sides: Record<string, TeamNo> | null;
         /** The room's Game Rules (migration 0033); fixed at creation. */
         gameRules: number;
+        /** For the host's friends only (migration 0038); fixed at creation. */
+        friendsOnly: boolean;
     } | null = null;
     /** The IP hash each socket arrived with, recorded once its hello proves who it is. */
     private pendingIp = new Map<WebSocket, string | null>();
@@ -618,6 +620,9 @@ class LobbyRoom {
             // The rules every member's window shows, and the ones a host promoted after the
             // creator left must launch with: only the creator's launcher used to know them.
             ...(this.info ? { game_rules: this.info.gameRules } : {}),
+            // Whether the room only lets the host's friends in, for every member's Invite
+            // button: only the creator's launcher knew it. Absent until the room's row was read.
+            ...(this.info ? { friends_only: this.info.friendsOnly } : {}),
         });
         const m = this.members[userId]!;
         // Everybody BUT the member who joined receives this, so a ladder he is still being placed
@@ -656,7 +661,8 @@ class LobbyRoom {
         if (this.info) return;
         try {
             const row = await ctx.db.prepare(
-                `SELECT max_players, spectator_slots, competitive, tournament_match_id, game_rules
+                `SELECT max_players, spectator_slots, competitive, tournament_match_id, game_rules,
+                        friends_only
                    FROM lobbies WHERE id = ?`,
             ).bind(this.lobbyId).first<{
                 max_players: number;
@@ -664,6 +670,7 @@ class LobbyRoom {
                 competitive: number;
                 tournament_match_id: string | null;
                 game_rules: number | null;
+                friends_only: number | null;
             }>();
             if (row) {
                 const tournamentMatchId = row.tournament_match_id ?? null;
@@ -679,6 +686,7 @@ class LobbyRoom {
                     tournamentMatchId,
                     sides: sides && Object.keys(sides).length > 0 ? sides : null,
                     gameRules: row.game_rules ?? 0,
+                    friendsOnly: row.friends_only === 1,
                 };
             }
         } catch {

@@ -10,6 +10,7 @@ import { requireAuth } from '../middleware/auth';
 import { userRateLimit, Limits } from '../middleware/rateLimit';
 import type { AppContext } from '../context';
 import * as store from './store';
+import { FRIENDS_FEATURE } from '../friends/store';
 
 /** What a launcher says in its hello when it draws private messages. */
 export const MESSAGES_FEATURE = 'direct_messages';
@@ -80,7 +81,13 @@ export function registerMessagesRest(app: FastifyInstance, ctx: AppContext): voi
         const who = await store.person(ctx.db, other(req));
         if (!who) throw Errors.NotFound('Player');
         if (who.user_id === req.userId) throw Errors.BadRequest('You cannot block yourself.');
-        await store.block(ctx.db, req.userId!, who.user_id, Date.now());
+        const { unfriended } = await store.block(ctx.db, req.userId!, who.user_id, Date.now());
+        // The friendship or request it ended leaves the other launcher's list. `none` draws no
+        // card there, so being blocked is not announced; only something that existed is undone.
+        if (unfriended) {
+            const me = await store.person(ctx.db, req.userId!);
+            if (me) ctx.globalChat.sendToFeature(who.user_id, FRIENDS_FEATURE, { type: 'friend_update', user: me, state: 'none' });
+        }
         return { blocked: true };
     });
 
@@ -89,7 +96,8 @@ export function registerMessagesRest(app: FastifyInstance, ctx: AppContext): voi
         return { blocked: false };
     });
 
-    // The launcher's "Receive private messages".
+    // The launcher's "Receive private messages", from before the three-way `messages_from` of
+    // POST /social/settings: on writes `all`, off writes `none`.
     app.post('/me/messages', { preHandler: write }, async (req) => {
         const on = (req.body as { receive?: unknown } | null)?.receive;
         if (typeof on !== 'boolean') throw Errors.BadRequest('receive must be true or false.');

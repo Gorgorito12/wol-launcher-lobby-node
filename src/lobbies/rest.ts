@@ -19,6 +19,8 @@ import type { AppContext } from '../context';
 import { onLobbiesChanged } from '../global/lobbiesChanged';
 import { buildLive, clearLiveMemo, loadLiveLobby, mayWatch, memoGet, memoPut } from './live';
 import { getTournament, isManager } from '../tournaments/store';
+import { invitedByHost, mayEnterFriendsRoom } from './friendsOnly';
+import { areFriends } from '../friends/store';
 
 /**
  * The "one active lobby" guard: is this player a member of some OTHER room that is still
@@ -59,6 +61,8 @@ interface LobbyRow {
     matchmaking_match_id: string | null;
     /** The Game Rules (migration 0033). 0 for every older room. */
     game_rules: number;
+    /** Only the host's friends and whom he invites (migration 0038). 0 for every older room. */
+    friends_only: number;
 }
 
 /** The tournament a room's bracket slot belongs to, for a window that opens with no other way to
@@ -84,6 +88,8 @@ interface CreateLobbyBody {
     competitive?: boolean;
     /** The Game Rules the host's game opens with. A request; see src/lobbies/gameRules.ts. */
     game_rules?: number;
+    /** Only the host's friends and whom he invites. A request; see src/lobbies/friendsOnly.ts. */
+    friends_only?: boolean;
 }
 
 interface JoinLobbyBody {
@@ -108,7 +114,7 @@ export const LOBBY_LIST_SQL =
     `SELECT l.id, l.host_user_id, l.title, l.mod_id, l.mod_combined_hash,
             l.max_players, l.spectator_slots, l.current_players, l.is_private,
             l.status, l.competitive, l.tournament_match_id, l.matchmaking_match_id,
-            l.game_rules,
+            l.game_rules, l.friends_only,
             ${ROOM_TOURNAMENT_ID_SQL} AS tournament_id,
             -- Counted rather than denormalised, unlike current_players. This is read
             -- once per row on a list capped at 100 and covered by lobby_members' own
@@ -175,6 +181,7 @@ async function buildLobbyList(ctx: AppContext): Promise<unknown> {
         tournament_match_id: string | null;
         matchmaking_match_id: string | null;
         game_rules: number;
+        friends_only: number;
         tournament_id: string | null;
         created_at: string;
         started_at: string | null;
@@ -230,6 +237,9 @@ async function buildLobbyList(ctx: AppContext): Promise<unknown> {
             competitive: r.competitive === 1,
             // What the host's game opens with, so a 40-minute treaty is not a surprise.
             game_rules: r.game_rules ?? 0,
+            // Listed like any room, so his friends find it; the join refuses everybody else.
+            // Additive.
+            friends_only: r.friends_only === 1,
             // Null for an ordinary room. Lets the rooms table show a tournament chip
             // and hide Join from anyone who is not one of the two entrants.
             tournament_match_id: r.tournament_match_id ?? null,
@@ -382,6 +392,7 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
             password: body.password,
             askedCompetitive: body.competitive,
             gameRules: body.game_rules,
+            friendsOnly: body.friends_only,
         });
         await recordIpHash(ctx, created.id, req.userId!, requestIpHash(ctx, req));
         return reply.code(201).send(created);
@@ -426,6 +437,7 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
             status: lobby.status,
             competitive: lobby.competitive === 1,
             game_rules: lobby.game_rules ?? 0,
+            friends_only: lobby.friends_only === 1,
             tournament_match_id: lobby.tournament_match_id ?? null,
             tournament_id: await tournamentIdOf(ctx, lobby.tournament_match_id),
             matchmaking: lobby.matchmaking_match_id != null,
@@ -520,6 +532,16 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
                 `SELECT 1 AS ok FROM matchmaking_match_players WHERE match_id = ? AND user_id = ?`,
             ).bind(lobby.matchmaking_match_id, userId).first<{ ok: number }>();
             if (!row) throw Errors.NotMatchParticipant();
+        }
+        // A room for the host's friends, by the same rule and in the same place: before the
+        // password, so a stranger learns nothing more about the room than that it is not his.
+        if (lobby.friends_only === 1 && !mayEnterFriendsRoom({
+            joinerId: userId,
+            hostId: lobby.host_user_id,
+            friendOfHost: lobby.host_user_id !== userId && await areFriends(ctx.db, lobby.host_user_id, userId),
+            invitedByHost: invitedByHost(lobbyId, userId, Date.now()),
+        })) {
+            throw Errors.FriendsOnly();
         }
         // Seats fill by ROLE, not by total. A room of five with one watching seat has four
         // player seats and one observer seat, and they run out independently: checking only

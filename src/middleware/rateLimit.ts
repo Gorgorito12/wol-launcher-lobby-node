@@ -226,6 +226,11 @@ export const Limits = {
     // per conversation looked at; sending has the global chat's own pace. By USER, as every write.
     MessagesReadUser: { scope: 'dm-read-u', keyKind: 'user', perMinute: 60,  perDay: 3000 } as const,
     MessagesSendUser: { scope: 'dm-send-u', keyKind: 'user', perMinute: 20,  perDay: 1000 } as const,
+    // Friends (src/friends). Reading is opening the Friends window; writing is a request, an
+    // answer, a removal or a setting, each a click. By USER, as every write. The real limits on
+    // requests are the per-day and pending caps in src/friends/store.ts; this only slows a script.
+    SocialReadUser:   { scope: 'social-r-u', keyKind: 'user', perMinute: 30,  perDay: 1500 } as const,
+    SocialWriteUser:  { scope: 'social-w-u', keyKind: 'user', perMinute: 20,  perDay: 400  } as const,
     LobbyCreateUser:  { scope: 'lcreate-u', keyKind: 'user', perMinute: 10,  perDay: 100  } as const,
     LobbyJoinUser:    { scope: 'ljoin-u',   keyKind: 'user', perMinute: 50,  perDay: 200  } as const,
     // The rooms list's per-host ping (GET /lobbies/radmin). A launcher asks every 10 s, only while

@@ -66,6 +66,8 @@ export interface LiveBody {
     max_players: number;
     spectator_slots: number;
     game_rules: number;
+    /** A room for the host's friends (migration 0038). Additive. */
+    friends_only: boolean;
     status: string;
     phase: LivePhase;
     started_at: string | null;
@@ -83,6 +85,7 @@ export interface LiveLobbyRow {
     max_players: number;
     spectator_slots: number;
     game_rules: number | null;
+    friends_only: number | null;
     status: string;
     started_at: string | null;
     closed_at: string | null;
@@ -94,7 +97,7 @@ export interface LiveLobbyRow {
 export async function loadLiveLobby(db: Db, lobbyId: string): Promise<LiveLobbyRow | undefined> {
     return db.prepare(
         `SELECT l.id, l.title, l.mod_id, l.competitive, l.max_players, l.spectator_slots, l.game_rules,
-                l.status, l.started_at, l.closed_at, l.tournament_match_id,
+                l.friends_only, l.status, l.started_at, l.closed_at, l.tournament_match_id,
                 (SELECT tm.tournament_id FROM tournament_matches tm WHERE tm.id = l.tournament_match_id) AS tournament_id
            FROM lobbies l WHERE l.id = ?`,
     ).bind(lobbyId).first<LiveLobbyRow>();
@@ -205,6 +208,7 @@ export async function buildLive(db: Db, row: LiveLobbyRow): Promise<LiveBody> {
         max_players: row.max_players,
         spectator_slots: row.spectator_slots ?? 0,
         game_rules: row.game_rules ?? 0,
+        friends_only: row.friends_only === 1,
         status: row.status,
         phase,
         started_at: row.status === 'in_game' || match ? row.started_at : null,

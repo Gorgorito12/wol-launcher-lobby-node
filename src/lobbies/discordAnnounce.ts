@@ -6,6 +6,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from '../env';
 import type { Db } from '../db';
 import { noteLobbiesChanged } from '../global/lobbiesChanged';
+import { forgetRoomInvites } from './friendsOnly';
 
 /**
  * Optional Discord channel announcements for lobbies, with LIVE updates.
@@ -503,6 +504,9 @@ export function notifyRoomChanged(
  */
 export function finalizeRoom(lobbyId: string, status: RoomStatus = 'closed'): void {
     noteLobbiesChanged();
+    // Every path that ends a room comes through here, announced or not, so this is where the
+    // host's invitations to it end too (./friendsOnly.ts).
+    forgetRoomInvites(lobbyId);
     void (async () => {
         const state = await ensureState(lobbyId);
         if (!state) return;

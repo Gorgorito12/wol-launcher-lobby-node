@@ -9,12 +9,14 @@
  * the promise in the launcher's privacy text does not depend on a timer.</p>
  */
 import type { Db } from '../db';
+import { areFriends, dropBetween } from '../friends/store';
 
 export const KEEP_DAYS = 30;
 export const MAX_BODY = 500;
 /** Messages one player may leave unread with another before waiting for them to look. */
 export const MAX_UNREAD_WITH_ONE = 20;
-/** People one player may write to for the first time in a day. Answering somebody is free. */
+/** People one player may write to for the first time in a day. Answering somebody, and writing
+ *  to a friend, is free. */
 export const MAX_NEW_PEOPLE_PER_DAY = 10;
 export const PAGE = 50;
 const MAX_CONVERSATIONS = 100;
@@ -50,7 +52,7 @@ export type Refusal =
     | 'not_found'       // nobody by that id, or banned
     | 'you_blocked'     // the sender blocked them; unblock first
     | 'you_are_off'     // the sender receives none, so nobody could answer
-    | 'refused'         // they receive none, or none from this player: deliberately not told apart
+    | 'refused'         // they receive none, friends' only, or none from this player: not told apart
     | 'waiting'         // MAX_UNREAD_WITH_ONE already waiting
     | 'too_many_people';
 
@@ -60,21 +62,29 @@ export async function person(db: Db, id: string): Promise<Person | undefined> {
     return db.prepare(`SELECT ${PERSON} FROM users u WHERE u.id = ?`).bind(id).first<Person>();
 }
 
-/** Null when `from` may write to `to` now. */
+/**
+ * Null when `from` may write to `to` now.
+ *
+ * <p>Reads `messages_from` (migration 0038); `messages_off` is still written for a rollback but
+ * never read. A target taking messages from friends only refuses everybody else in the same word
+ * as a block, so nobody learns which of the three it was.</p>
+ */
 export async function refusalFor(db: Db, from: string, to: string, now: number): Promise<Refusal | null> {
     const users = (await db.prepare(
-        `SELECT id, is_banned, messages_off FROM users WHERE id IN (?, ?)`,
-    ).bind(from, to).all<{ id: string; is_banned: number; messages_off: number }>()).results;
+        `SELECT id, is_banned, messages_from FROM users WHERE id IN (?, ?)`,
+    ).bind(from, to).all<{ id: string; is_banned: number; messages_from: string }>()).results;
     const target = users.find((u) => u.id === to);
     if (!target || target.is_banned === 1) return 'not_found';
-    if (users.find((u) => u.id === from)?.messages_off === 1) return 'you_are_off';
+    if (users.find((u) => u.id === from)?.messages_from === 'none') return 'you_are_off';
 
     const blocks = (await db.prepare(
         `SELECT blocker_id FROM user_blocks
           WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)`,
     ).bind(from, to, to, from).all<{ blocker_id: string }>()).results;
     if (blocks.some((b) => b.blocker_id === from)) return 'you_blocked';
-    if (blocks.length > 0 || target.messages_off === 1) return 'refused';
+    if (blocks.length > 0 || target.messages_from === 'none') return 'refused';
+    const friends = await areFriends(db, from, to);
+    if (target.messages_from === 'friends' && !friends) return 'refused';
 
     const pair = await db.prepare(
         `SELECT COUNT(*) AS total,
@@ -83,16 +93,21 @@ export async function refusalFor(db: Db, from: string, to: string, now: number):
           WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)) AND created_at > ?`,
     ).bind(from, from, to, to, from, cutoff(now)).first<{ total: number; waiting: number | null }>();
     if ((pair?.waiting ?? 0) >= MAX_UNREAD_WITH_ONE) return 'waiting';
-    if ((pair?.total ?? 0) > 0) return null;
+    if ((pair?.total ?? 0) > 0 || friends) return null;
 
+    // A friend written to first today is not one of the new people either: the cap is against
+    // somebody writing round to strangers, and a friend accepted them.
     const fresh = await db.prepare(
         `SELECT COUNT(*) AS n
            FROM (SELECT to_id, MIN(id) AS first_id, MIN(created_at) AS first_at
                    FROM direct_messages WHERE from_id = ? GROUP BY to_id) s
           WHERE s.first_at > ?
             AND NOT EXISTS (SELECT 1 FROM direct_messages o
-                             WHERE o.from_id = s.to_id AND o.to_id = ? AND o.id < s.first_id)`,
-    ).bind(from, now - DAY_MS, from).first<{ n: number }>();
+                             WHERE o.from_id = s.to_id AND o.to_id = ? AND o.id < s.first_id)
+            AND NOT EXISTS (SELECT 1 FROM friendships f
+                             WHERE f.status = 'accepted'
+                               AND ((f.user_a = ? AND f.user_b = s.to_id) OR (f.user_a = s.to_id AND f.user_b = ?)))`,
+    ).bind(from, now - DAY_MS, from, from, from).first<{ n: number }>();
     return (fresh?.n ?? 0) >= MAX_NEW_PEOPLE_PER_DAY ? 'too_many_people' : null;
 }
 
@@ -153,27 +168,37 @@ export async function blockedBy(db: Db, me: string): Promise<Person[]> {
     ).bind(me).all<Person>()).results;
 }
 
-/** Blocking also clears what was waiting: a count for somebody you silenced would never go away. */
-export async function block(db: Db, me: string, other: string, now: number): Promise<void> {
+/**
+ * Blocking also clears what was waiting: a count for somebody you silenced would never go away.
+ * It ends a friendship or a request between the two as well, either way; the answer says whether
+ * there was one, so the caller can tell the other launcher to drop it.
+ */
+export async function block(db: Db, me: string, other: string, now: number): Promise<{ unfriended: boolean }> {
+    const unfriended = await dropBetween(db, me, other);
     await db.batch([
         db.prepare(`INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)`)
             .bind(me, other, now),
         db.prepare(`UPDATE direct_messages SET read_at = ? WHERE to_id = ? AND from_id = ? AND read_at IS NULL`)
             .bind(now, me, other),
     ]);
+    return { unfriended };
 }
 
 export async function unblock(db: Db, me: string, other: string): Promise<void> {
     await db.prepare(`DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?`).bind(me, other).run();
 }
 
+/** The old switch's view of `messages_from`: friends only still receives. */
 export async function receives(db: Db, me: string): Promise<boolean> {
-    const row = await db.prepare(`SELECT messages_off FROM users WHERE id = ?`).bind(me).first<{ messages_off: number }>();
-    return row?.messages_off !== 1;
+    const row = await db.prepare(`SELECT messages_from FROM users WHERE id = ?`).bind(me).first<{ messages_from: string }>();
+    return row?.messages_from !== 'none';
 }
 
+/** The old switch (POST /me/messages): on is everybody, off is nobody. messages_off is kept in
+ *  step for a server rolled back to before migration 0038. */
 export async function setReceives(db: Db, me: string, on: boolean): Promise<void> {
-    await db.prepare(`UPDATE users SET messages_off = ? WHERE id = ?`).bind(on ? 0 : 1, me).run();
+    await db.prepare(`UPDATE users SET messages_from = ?, messages_off = ? WHERE id = ?`)
+        .bind(on ? 'all' : 'none', on ? 0 : 1, me).run();
 }
 
 export async function purge(db: Db, now: number): Promise<number> {

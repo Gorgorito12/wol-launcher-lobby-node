@@ -30,6 +30,7 @@ import { registerTournamentsRest } from './tournaments/rest';
 import { registerTeamsRest } from './teams/rest';
 import { registerUsersRest } from './users/rest';
 import { registerMessagesRest, scheduleMessagesPurge } from './messages/rest';
+import { registerFriendsRest } from './friends/rest';
 import { registerAchievementsRest } from './achievements/rest';
 import { sweepStaleTournaments } from './tournaments/sweep';
 import { maybePostMonthlyHighlights } from './stats/highlightsAnnounce';
@@ -218,6 +219,7 @@ async function main(): Promise<void> {
     registerTeamsRest(app, ctx);
     registerUsersRest(app, ctx);
     registerMessagesRest(app, ctx);
+    registerFriendsRest(app, ctx);
     registerAchievementsRest(app, ctx);
     registerMatchmakingRest(app, ctx);
 

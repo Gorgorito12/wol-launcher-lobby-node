@@ -13,6 +13,8 @@ import { MatchesChangedBatcher } from './matchesChanged';
 import { forgetLobbyLists, LobbiesChangedBatcher, setLobbiesChangedSink } from './lobbiesChanged';
 import type { Matchmaker, MmTransport } from '../matchmaking/Matchmaker';
 import { validMentions } from './mentions';
+import { inviteFacts, inviteRefused } from '../friends/store';
+import { rememberHostInvite } from '../lobbies/friendsOnly';
 
 /**
  * Process-wide GLOBAL chat room — a single instance for the whole
@@ -42,7 +44,11 @@ import { validMentions } from './mentions';
  *                     global_state {history, online, onlineUsers}, invite {from, lobbyId,
  *                     roomName, modId}, invite_sent {login}, match_rated {...},
  *                     tournament_update {...}, team_invite {...}, direct_message {message, from},
- *                     error {code, message}, pong
+ *                     friend_update {user, state}, error {code, message}, pong
+ *
+ * A player who chose to appear offline (users.appear_offline, migration 0038) is in neither
+ * `onlineUsers` nor `online`, and an invitation to him answers `invite_target_offline`; he still
+ * receives every frame. A friends-only room's `lobby_created` goes to the host's friends only.
  *
  * A token that does not verify (expired, or signed with a key the server no longer has) gets
  * `error invalid_token` and a 4003 close. The launcher signs the player out on it; it used to
@@ -68,6 +74,9 @@ interface AttachedSocket {
     inviteCount: number;
     /** What the launcher said it understands in its hello (`features`). */
     features: Set<string>;
+    /** Left out of the players list and the count (users.appear_offline). Read at hello and
+     *  changed live by POST /social/settings through {@link GlobalChatRoom.setAppearOffline}. */
+    appearOffline: boolean;
 }
 
 interface ChatLine {
@@ -83,6 +92,15 @@ interface ChatLine {
 
 const IDLE_KICK_AFTER_MS = 90 * 1000;
 const MAX_CHAT_LEN = 500;
+
+/** The line as `userId` gets it when he blocked its author: the same words, not naming him, so
+ *  his launcher marks nothing. A copy; the ring keeps the line whole for everybody else. */
+export function withoutMention<T extends { mentions?: string[] }>(line: T, userId: string): T {
+    if (!line.mentions?.includes(userId)) return line;
+    const { mentions, ...rest } = line;
+    const left = mentions.filter((id) => id !== userId);
+    return (left.length > 0 ? { ...rest, mentions: left } : rest) as T;
+}
 
 export class GlobalChatRoom implements MmTransport {
     private chatRing: ChatLine[] = [];
@@ -108,9 +126,28 @@ export class GlobalChatRoom implements MmTransport {
         this.matchmaker = m;
     }
 
-    /** Live count of authenticated sockets — the presence number. */
+    /** The presence number: authenticated sockets, less whoever appears offline. */
     get onlineCount(): number {
-        return this.attached.size;
+        return this.visible().length;
+    }
+
+    /** Whom the players list shows: everybody connected who has not chosen to appear offline. */
+    private visible(): AttachedSocket[] {
+        return [...this.attached.values()].filter((a) => !a.appearOffline);
+    }
+
+    /**
+     * A player switched "appear offline" (POST /social/settings): his socket keeps everything,
+     * and everybody's players list and count change now rather than at his next reconnect.
+     */
+    setAppearOffline(userId: string, on: boolean): void {
+        let changed = false;
+        for (const a of this.attached.values()) {
+            if (a.userId !== userId || a.appearOffline === on) continue;
+            a.appearOffline = on;
+            changed = true;
+        }
+        if (changed) void this.broadcastPresence().catch(() => { /* swallow */ });
     }
 
     /**
@@ -173,7 +210,7 @@ export class GlobalChatRoom implements MmTransport {
 
         switch (f.type) {
             case 'chat':
-                this.handleChat(ws, ctx, attached, f);
+                await this.handleChat(ws, ctx, attached, f);
                 break;
             case 'invite':
                 await this.handleInvite(ws, ctx, attached, f);
@@ -228,13 +265,13 @@ export class GlobalChatRoom implements MmTransport {
         }
 
         // The sender must actually be in that (still-active) lobby.
-        let room: { title: string; mod_id: string } | null = null;
+        let room: { title: string; mod_id: string; host_user_id: string } | null = null;
         try {
             room = (await ctx.db.prepare(
-                `SELECT l.title AS title, l.mod_id AS mod_id
+                `SELECT l.title AS title, l.mod_id AS mod_id, l.host_user_id AS host_user_id
                  FROM lobbies l JOIN lobby_members lm ON lm.lobby_id = l.id
                  WHERE l.id = ? AND lm.user_id = ? AND l.status IN ('open','locked','in_game')`,
-            ).bind(lobbyId, attached.userId).first<{ title: string; mod_id: string }>()) ?? null;
+            ).bind(lobbyId, attached.userId).first<{ title: string; mod_id: string; host_user_id: string }>()) ?? null;
         } catch {
             room = null;
         }
@@ -243,16 +280,33 @@ export class GlobalChatRoom implements MmTransport {
             return;
         }
 
-        // Find the target's live socket (one per user).
+        // Find the target's live socket (one per user). Somebody appearing offline is offline
+        // here too, in the same words: an invitation must not be a way to find him.
         let targetWs: WebSocket | null = null;
         let targetLogin = '';
         for (const [otherWs, other] of this.attached) {
-            if (other.userId === targetUserId) { targetWs = otherWs; targetLogin = other.login; break; }
+            if (other.userId === targetUserId && !other.appearOffline) { targetWs = otherWs; targetLogin = other.login; break; }
         }
         if (!targetWs) {
             this.sendError(ws, 'invite_target_offline', 'That player is offline');
             return;
         }
+
+        // The target's own choice (users.invites_from) or a block of the sender: one code for
+        // the three, so nobody learns he was blocked. A failed read refuses rather than rings.
+        let refused = true;
+        try {
+            refused = inviteRefused(await inviteFacts(ctx.db, attached.userId, targetUserId));
+        } catch { /* refused stays true */ }
+        if (refused) {
+            this.sendError(ws, 'invite_refused', 'That player is not taking invitations from you');
+            return;
+        }
+
+        // The host's word opens a friends-only room to the one he invited (src/lobbies/friendsOnly.ts).
+        // Remembered whatever the room is: the join asks only for a friends-only one, and the
+        // entry costs less than the read that would tell them apart.
+        if (room.host_user_id === attached.userId) rememberHostInvite(lobbyId, targetUserId, now);
 
         this.send(targetWs, {
             type: 'invite',
@@ -331,6 +385,9 @@ export class GlobalChatRoom implements MmTransport {
      * Broadcast a "new room" announcement to every connected launcher so it can
      * show a small in-app toast. The client filters (not-own, mod-installed) and
      * dedups. Called from POST /lobbies for NON-private rooms only. Best-effort.
+     *
+     * A friends-only room passes `onlyTo` (the host and his friends): everybody else would be
+     * toasted a room that refuses him.
      */
     announceLobbyCreated(lobby: {
         id: string;
@@ -343,23 +400,34 @@ export class GlobalChatRoom implements MmTransport {
         competitive: boolean;
         /** The room's Game Rules; absent on a caller that does not know them (= Standard). */
         gameRules?: number;
+        /** For the host's friends only; absent = false. */
+        friendsOnly?: boolean;
+        /** The only users told, or null/absent for everybody. */
+        onlyTo?: ReadonlySet<string> | null;
     }): void {
         try {
-            this.broadcast(
-                {
-                    type: 'lobby_created',
-                    lobby: {
-                        id: lobby.id,
-                        title: lobby.title,
-                        modId: lobby.modId,
-                        maxPlayers: lobby.maxPlayers,
-                        competitive: lobby.competitive,
-                        gameRules: lobby.gameRules ?? 0,
-                        host: { userId: lobby.hostUserId, login: lobby.hostName, avatarUrl: lobby.hostAvatar },
-                    },
+            const frame = {
+                type: 'lobby_created',
+                lobby: {
+                    id: lobby.id,
+                    title: lobby.title,
+                    modId: lobby.modId,
+                    maxPlayers: lobby.maxPlayers,
+                    competitive: lobby.competitive,
+                    gameRules: lobby.gameRules ?? 0,
+                    // camelCase like the rest of this frame. Additive.
+                    friendsOnly: lobby.friendsOnly === true,
+                    host: { userId: lobby.hostUserId, login: lobby.hostName, avatarUrl: lobby.hostAvatar },
                 },
-                null,
-            );
+            };
+            const only = lobby.onlyTo;
+            if (!only) {
+                this.broadcast(frame, null);
+                return;
+            }
+            for (const [ws, a] of this.attached) {
+                if (only.has(a.userId) && ws.readyState === 1) this.send(ws, frame);
+            }
         } catch { /* never break room creation on a broadcast hiccup */ }
     }
 
@@ -550,13 +618,22 @@ export class GlobalChatRoom implements MmTransport {
         // The JWT carries no avatar, so do ONE cheap indexed read here (per
         // connection, not per message) to show real Discord avatars in chat.
         // Cosmetic — a DB hiccup mustn't block joining the chat.
+        //
+        // The same read says whether he appears offline. A failed read hides him: shown by
+        // mistake breaks what he asked for, hidden by mistake lasts until his next reconnect.
         let avatarUrl: string | null = null;
+        let appearOffline = true;
         try {
             const u = await ctx.db.prepare(
-                `SELECT avatar_url FROM users WHERE id = ?`,
-            ).bind(userId).first<{ avatar_url: string | null }>();
+                `SELECT avatar_url, appear_offline FROM users WHERE id = ?`,
+            ).bind(userId).first<{ avatar_url: string | null; appear_offline: number }>();
             avatarUrl = u?.avatar_url ?? null;
+            appearOffline = u?.appear_offline === 1;
         } catch { /* leave null → client falls back to the monogram */ }
+
+        // The authors he blocked, for the history below. Best-effort like the avatar.
+        let blockedAuthors = new Set<string>();
+        try { blockedAuthors = await this.blockedBy(ctx, userId); } catch { /* none known */ }
 
         // One socket per user: drop any previous socket this user holds so
         // they can't multiply connections or double-count presence. Done
@@ -594,14 +671,16 @@ export class GlobalChatRoom implements MmTransport {
                     ? (frame.features as unknown[]).filter((x): x is string => typeof x === 'string').slice(0, 32)
                     : [],
             ),
+            appearOffline,
         });
 
         // Hand the joiner the recent history + current presence in one
-        // frame, then tell everyone the count ticked up.
+        // frame, then tell everyone the count ticked up. A line by somebody he blocked does not
+        // mention him here either, as it did not when it was said (handleChat).
         this.send(ws, {
             type: 'global_state',
-            history: this.chatRing,
-            online: this.attached.size,
+            history: this.chatRing.map((l) => (blockedAuthors.has(l.userId) ? withoutMention(l, userId) : l)),
+            online: this.onlineCount,
             onlineUsers: await this.onlineUsers(),
         });
         await this.broadcastPresence();
@@ -614,12 +693,12 @@ export class GlobalChatRoom implements MmTransport {
         } catch { /* never break a hello */ }
     }
 
-    private handleChat(
+    private async handleChat(
         ws: WebSocket,
         ctx: AppContext,
         attached: AttachedSocket,
         frame: { type: string } & Record<string, unknown>,
-    ): void {
+    ): Promise<void> {
         const now = Date.now();
 
         // Auto-timeout: while muted, every message is dropped with the
@@ -670,15 +749,43 @@ export class GlobalChatRoom implements MmTransport {
         };
         const mentions = validMentions(frame.mentions, body, (id) => this.loginOf(id));
         if (mentions.length > 0) line.mentions = mentions;
+
+        // Whoever was mentioned but blocked the author gets the line without his own mention, so
+        // no notice rings for it; everybody else, the author included, gets it whole, so the
+        // author cannot see the block either. A failed read drops every mention: a missing
+        // highlight is a smaller fault than ringing for somebody who asked not to hear him.
+        const quiet = new Map<string, object>();
+        if (mentions.length > 0) {
+            try {
+                const ids = mentions.map(() => '?').join(', ');
+                const blockers = (await ctx.db.prepare(
+                    `SELECT blocker_id FROM user_blocks WHERE blocked_id = ? AND blocker_id IN (${ids})`,
+                ).bind(attached.userId, ...mentions).all<{ blocker_id: string }>()).results;
+                for (const b of blockers) quiet.set(b.blocker_id, { type: 'chat', line: withoutMention(line, b.blocker_id) });
+            } catch {
+                delete line.mentions;
+            }
+        }
+
         this.chatRing.push(line);
         const max = ctx.config.globalChatHistory;
         while (this.chatRing.length > max) this.chatRing.shift();
-        this.broadcast({ type: 'chat', line }, null);
+        this.broadcast({ type: 'chat', line }, null, quiet);
     }
 
-    /** The name of somebody who is here or wrote lately; nobody else can be mentioned. */
+    /** Ids of the players `userId` blocked: their lines never mention him (handleHello). */
+    private async blockedBy(ctx: AppContext, userId: string): Promise<Set<string>> {
+        const rows = (await ctx.db.prepare(`SELECT blocked_id FROM user_blocks WHERE blocker_id = ?`)
+            .bind(userId).all<{ blocked_id: string }>()).results;
+        return new Set(rows.map((r) => r.blocked_id));
+    }
+
+    /**
+     * The name of somebody who is here or wrote lately; nobody else can be mentioned. Somebody
+     * appearing offline counts as away, or a mention that sticks would say he is here.
+     */
     private loginOf(userId: string): string | undefined {
-        for (const a of this.attached.values()) if (a.userId === userId) return a.login;
+        for (const a of this.attached.values()) if (a.userId === userId && !a.appearOffline) return a.login;
         return this.chatRing.find((l) => l.userId === userId)?.login;
     }
 
@@ -719,10 +826,8 @@ export class GlobalChatRoom implements MmTransport {
     // ---------- broadcast / send helpers --------------------------
 
     private async broadcastPresence(): Promise<void> {
-        this.broadcast(
-            { type: 'presence', online: this.attached.size, onlineUsers: await this.onlineUsers() },
-            null,
-        );
+        const onlineUsers = await this.onlineUsers();
+        this.broadcast({ type: 'presence', online: this.onlineCount, onlineUsers }, null);
     }
 
     /**
@@ -755,22 +860,32 @@ export class GlobalChatRoom implements MmTransport {
             userId: string; login: string; avatarUrl: string | null;
             status: string; rating: number | null; rd: number | null; ladderRank?: number;
             ratingTeam: number | null; rdTeam: number | null; ladderRankTeam?: number;
-            badgeMode?: string;
+            badgeMode?: string; lobbyId?: string;
         }[]> {
         const statusByUser = new Map<string, string>();
+        // The room each player is in, so a friend can follow him there. Never a tournament
+        // room's: a private tournament's room is nobody else's business, and no tournament room
+        // lets a stranger in anyway.
+        const lobbyByUser = new Map<string, string>();
         const ratingByUser = new Map<string, number>();
+        // Whom the list shows. Somebody appearing offline is in no part of it, and no query
+        // below asks about him.
+        const shown = this.visible();
         try {
             if (this.ctx) {
                 const rows = await this.ctx.db
                     .prepare(
-                        `SELECT lm.user_id AS userId, l.status AS status
+                        `SELECT lm.user_id AS userId, l.status AS status, l.id AS lobbyId,
+                                l.tournament_match_id AS tournamentMatchId
                          FROM lobby_members lm JOIN lobbies l ON l.id = lm.lobby_id
                          WHERE l.status IN ('open','locked','in_game')`,
                     )
                     .bind()
-                    .all<{ userId: string; status: string }>();
+                    .all<{ userId: string; status: string; lobbyId: string; tournamentMatchId: string | null }>();
                 for (const r of rows.results) {
                     statusByUser.set(r.userId, r.status === 'in_game' ? 'in_game' : 'in_room');
+                    if (r.tournamentMatchId) lobbyByUser.delete(r.userId);
+                    else lobbyByUser.set(r.userId, r.lobbyId);
                 }
             }
         } catch {
@@ -800,7 +915,7 @@ export class GlobalChatRoom implements MmTransport {
         const gamesByUser = new Map<string, number>();
         const gamesTeamByUser = new Map<string, number>();
         try {
-            const ids = [...new Set([...this.attached.values()].map((a) => a.userId))];
+            const ids = [...new Set(shown.map((a) => a.userId))];
             if (this.ctx && ids.length > 0) {
                 // Through the same helper the engine reads, the deviation grown to now. Every id
                 // comes back, the defaults standing for "unrated".
@@ -834,7 +949,7 @@ export class GlobalChatRoom implements MmTransport {
         // the room use, so the three surfaces cannot disagree about who is 3rd. 0 = not on the
         // ladder (the Discovery badge); a user missing from the map — the helper failed — is
         // sent WITHOUT the field, which the launcher reads as "unknown" and draws no badge.
-        const connectedIds = [...this.attached.values()].map((a) => a.userId);
+        const connectedIds = shown.map((a) => a.userId);
         const ranks = this.ctx
             ? await ladderRanks(this.ctx, connectedIds, 'default')
             : new Map<string, number>();
@@ -856,8 +971,9 @@ export class GlobalChatRoom implements MmTransport {
             badgeMode?: string;
             gamesPlayed?: number; gamesPlayedTeam?: number;
             inPlacement?: boolean; inPlacementTeam?: boolean;
+            lobbyId?: string;
         }[] = [];
-        for (const a of this.attached.values()) {
+        for (const a of shown) {
             // A player still being PLACED is listed without that ladder's number: presence is ONE
             // payload for everybody, so it goes to nobody, and his own launcher takes it from his
             // standing (src/elo/placementPrivacy.ts). The progress beside it stays.
@@ -881,18 +997,23 @@ export class GlobalChatRoom implements MmTransport {
                     ? isInPlacement(gamesByUser.get(a.userId) ?? 0, 'default') : undefined,
                 inPlacementTeam: ratingsKnown
                     ? isInPlacement(gamesTeamByUser.get(a.userId) ?? 0, 'team') : undefined,
+                // Omitted, not null, outside a room or in a tournament room. Additive.
+                lobbyId: lobbyByUser.get(a.userId),
             }));
         }
         return out;
     }
 
-    private broadcast(frame: object, exclude: WebSocket | null): void {
+    /** `instead` gives some users their own copy of the frame (userId → frame), for the
+     *  mentions a block must silence (handleChat). */
+    private broadcast(frame: object, exclude: WebSocket | null, instead?: ReadonlyMap<string, object>): void {
         const payload = JSON.stringify(frame);
         const now = Date.now();
         for (const [ws, attached] of this.attached) {
             if (ws === exclude) continue;
             if (ws.readyState !== 1 /* OPEN */) continue;
-            try { ws.send(payload); }
+            const own = instead?.get(attached.userId);
+            try { ws.send(own ? JSON.stringify(own) : payload); }
             catch { this.attached.delete(ws); }
             // Idle kick: the launcher pings every 30 s, so anything quiet
             // for 90 s+ is a dead socket the OS hasn't reaped yet.

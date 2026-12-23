@@ -117,6 +117,13 @@ export const Errors = {
         'not_match_participant',
         'This room was opened for a quick match between two other players.',
     ),
+    // A room for the host's friends (src/lobbies/friendsOnly.ts): a friend of the host, or
+    // somebody the host invited, may enter; nobody else.
+    FriendsOnly: () => new HttpError(
+        403,
+        'friends_only',
+        "This room is for the host's friends and the players the host invites.",
+    ),
     TournamentClosed: () => new HttpError(
         409,
         'tournament_closed',

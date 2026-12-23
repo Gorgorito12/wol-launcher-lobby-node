@@ -33,6 +33,8 @@ import { shortId, sha256Hex } from '../lib/ids';
 import { announceLobbyCreated, finalizeRoom } from './discordAnnounce';
 import { noteLobbiesChanged } from '../global/lobbiesChanged';
 import { isRankedMod } from '../elo/ratability';
+import { announcementFor, resolveFriendsOnly } from './friendsOnly';
+import { friendIds } from '../friends/store';
 import type { AppContext } from '../context';
 
 /**
@@ -116,6 +118,12 @@ export interface CreateLobbyInput {
      */
     spectatorSlots?: number;
     password?: string;
+    /**
+     * Only the host's friends and whoever the host invites may enter (./friendsOnly.ts). A
+     * request: a bound room is never friends-only. Absent = open to everybody, which is what
+     * every older launcher sends.
+     */
+    friendsOnly?: boolean;
     /** A request, not a decision. Clamped below; the result is echoed back. */
     askedCompetitive?: boolean;
     /**
@@ -176,6 +184,9 @@ export interface CreatedLobby {
     matchmaking: boolean;
     /** The EFFECTIVE Game Rules after clamping (gameRules.ts). Additive. */
     game_rules: number;
+    /** Whether the room is for the host's friends, as STORED: the launcher's room says what the
+     *  server decided rather than what it asked for. Additive. */
+    friends_only: boolean;
 }
 
 export async function createLobby(
@@ -229,10 +240,12 @@ export async function createLobby(
     const isPrivate = passwordHash ? 1 : 0;
     const tournamentMatchId = input.tournamentMatchId ?? null;
     const matchmakingMatchId = input.matchmakingMatchId ?? null;
+    const bound = tournamentMatchId !== null || matchmakingMatchId !== null;
     const gameRules = resolveGameRules(input.gameRules, {
         competitive: competitive === 1,
-        bound: tournamentMatchId !== null || matchmakingMatchId !== null,
+        bound,
     });
+    const friendsOnly = resolveFriendsOnly(input.friendsOnly, { bound });
 
     await ctx.db.batch([
         ctx.db.prepare(
@@ -242,12 +255,12 @@ export async function createLobby(
             `INSERT INTO lobbies (id, host_user_id, created_by, title, mod_id, mod_combined_hash,
                                   max_players, current_players, is_private, password_hash,
                                   status, competitive, tournament_match_id, spectator_slots,
-                                  matchmaking_match_id, game_rules)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?, ?, ?, ?, ?)`,
+                                  matchmaking_match_id, game_rules, friends_only)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?, ?, ?, ?, ?, ?)`,
         ).bind(
             lobbyId, userId, userId, title, input.modId, input.modCombinedHash,
             maxPlayers, isPrivate, passwordHash, competitive, tournamentMatchId, spectatorSlots,
-            matchmakingMatchId, gameRules,
+            matchmakingMatchId, gameRules, friendsOnly ? 1 : 0,
         ),
         ctx.db.prepare(
             `INSERT INTO lobby_members (lobby_id, user_id, role) VALUES (?, ?, 'player')`,
@@ -263,12 +276,16 @@ export async function createLobby(
 
     // Announce the new room — both to the in-app global toast (every connected launcher)
     // and to Discord (only if a webhook is configured). BOTH skip private rooms, and both
-    // skip rooms created with `announce: false`. Best-effort: the Discord one is never
-    // awaited so it can't add latency, and each swallows its own errors internally.
+    // skip rooms created with `announce: false`. A friends-only room is toasted to the
+    // host's friends alone and never posted (see announcementFor). Best-effort: the Discord
+    // one is never awaited so it can't add latency, and each swallows its own errors internally.
     // The launchers' room lists, private rooms included (the frame carries nothing).
     noteLobbiesChanged();
 
-    if (isPrivate === 0 && input.announce !== false) {
+    const announcement = announcementFor({
+        isPrivate: isPrivate === 1, friendsOnly, announce: input.announce !== false,
+    });
+    if (announcement.toast !== 'nobody') {
         const host = await ctx.db.prepare(
             `SELECT display_name, discord_username, avatar_url FROM users WHERE id = ?`,
         ).bind(userId).first<{
@@ -279,14 +296,25 @@ export async function createLobby(
         const hostName = host?.display_name || host?.discord_username || 'Unknown';
         const hostAvatar = host?.avatar_url ?? null;
 
-        ctx.globalChat.announceLobbyCreated({
-            id: lobbyId, title, modId: input.modId, maxPlayers,
-            hostUserId: userId, hostName, hostAvatar,
-            competitive: competitive === 1,
-            gameRules,
-        });
+        // For a friends-only room, the host's friends. A failed read tells nobody rather than
+        // everybody: the toast is a courtesy, the room is still in the list.
+        let onlyTo: Set<string> | null | undefined = null;
+        if (announcement.toast === 'friends') {
+            try { onlyTo = new Set([...await friendIds(ctx.db, userId), userId]); }
+            catch { onlyTo = undefined; }
+        }
+        if (onlyTo !== undefined) {
+            ctx.globalChat.announceLobbyCreated({
+                id: lobbyId, title, modId: input.modId, maxPlayers,
+                hostUserId: userId, hostName, hostAvatar,
+                competitive: competitive === 1,
+                gameRules,
+                friendsOnly,
+                onlyTo,
+            });
+        }
 
-        if (cfg.discordWebhookUrls.length > 0) {
+        if (announcement.discord && cfg.discordWebhookUrls.length > 0) {
             void announceLobbyCreated({
                 id: lobbyId, title, modId: input.modId, maxPlayers,
                 isPrivate: false, hostName, hostAvatar,
@@ -310,6 +338,7 @@ export async function createLobby(
         tournament_match_id: tournamentMatchId,
         matchmaking: matchmakingMatchId !== null,
         game_rules: gameRules,
+        friends_only: friendsOnly,
     };
 }
 

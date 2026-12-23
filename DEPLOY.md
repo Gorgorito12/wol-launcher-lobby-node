@@ -1472,3 +1472,68 @@ wins over the new default. Set them to 60 or delete the lines.
 - **Tournament entries carry `ladder_rating`** beside `ladder_rank`, which their badge needs.
 
 Launchers not yet updated keep drawing the old badges, by share of the table, until they update.
+
+## Friends (migration 0038, 2026-12-23)
+
+Deploy the server first, then publish the launcher. Everything is additive: an older launcher
+never calls the new routes, never announces the `friends` hello feature, and ignores the new
+fields.
+
+**Back up the database before this deploy.** 0038 rewrites a column on every user (it carries
+`messages_off` over into `messages_from`), so take a copy while the old server still runs:
+
+```bash
+sqlite3 /var/lib/wol-lobby/lobby.db ".backup '/var/lib/wol-lobby/lobby-before-0038.db'"
+```
+
+Then `git pull` and restart as usual; the restart applies the migration (`[migrate] applied:
+0038_friends.sql` in the journal).
+
+**What the migration adds:**
+- `users.messages_from` (`all` | `friends` | `none`), filled from `messages_off` (1 becomes
+  `none`). `messages_off` stays and is still WRITTEN (on for `none`), so a rollback to the code
+  before 0038 keeps "nobody" right; it is no longer read.
+- `users.invites_from` (`all` | `friends` | `none`) and `users.appear_offline` (0/1).
+- `lobbies.friends_only` (0/1).
+- `friendships` (one row per pair, the smaller id first; `pending` or `accepted`, who asked,
+  when), `friend_declines` (for the wait after a "no") and `friend_requests_sent` (for the
+  daily cap). The last two drop what is past its wait or its day whenever a request is sent.
+
+**Routes** (signed in; `Limits.SocialReadUser` / `Limits.SocialWriteUser`):
+- `GET /social` — `friends`, `incoming`, `outgoing`, `blocked`, `conversations`, `settings`.
+- `POST /social/settings` with any of `messages_from`, `invites_from`, `appear_offline` (null or
+  absent leaves a value) — answers the whole `settings`; a bad value is 400. Appearing offline
+  takes effect on everybody's players list at once.
+- `POST /friends/:userId` — asks, or accepts what that player asked (two crossed requests are a
+  friendship at once); answers `{ state }`: `friends`, `outgoing`, `incoming` or `none`, from the
+  caller's side. `DELETE /friends/:userId` declines, cancels or ends one; answers `{ state: 'none' }`.
+- Refusals: 404 unknown or banned; 400 oneself; 403 `friend_refused` (a block either way, never
+  which side); 409 `friend_limit` (`details.side`: `mine` or `theirs`); 429 `friend_pending_limit`,
+  `friend_daily_limit`, `friend_wait` (`details.retry_after`, seconds).
+- `POST /lobbies` takes `friends_only`; it is echoed in the 201 and sent as `friends_only` in
+  `GET /lobbies`, `GET /lobbies/:id`, `GET /lobbies/:id/live` and the room's `room_state`.
+  `POST /lobbies/:id/join` refuses such a room with 403 `friends_only` unless the joiner is the
+  host, a friend of the host, or somebody the host invited (in memory, for that room's life or
+  24 hours). A tournament or quick-match room is never friends-only.
+- `GET /messages` keeps `receive` (false only for `none`), and `POST /me/messages` writes
+  `all` / `none`.
+
+**Limits** (constants in `src/friends/store.ts`): 200 friends, 50 requests waiting at once, 20
+requests a day (a cancelled one still counts), 7 days before asking again somebody who said no.
+Ending a friendship or cancelling starts no wait. Writing a private message to a friend never
+counts among the 10 new people a day, and `messages_from: friends` refuses everybody else with
+the same `dm_refused` as a block.
+
+**On the global socket:**
+- `friend_update { user, state }` to the OTHER person after each change, `state` from his side,
+  only to launchers that announced `friends`. A block that ends a friendship or a request sends
+  it with `none`; the launcher draws no card for `none`, so nothing is announced.
+- A player appearing offline is left out of `onlineUsers` and of `online`; he still receives
+  every frame. An invitation to him answers `invite_target_offline`, as for somebody offline.
+- `onlineUsers` entries gain `lobbyId` while the player is in a room (never for a tournament room).
+- An invitation the target does not take answers the new error `invite_refused`: he blocked the
+  sender, or takes invitations from nobody, or from friends only. One code for the three.
+- A friends-only room's `lobby_created` goes to the host and his friends only (`friendsOnly` in
+  the frame's camelCase `lobby`), and the room is never posted on Discord.
+- A chat line that mentions somebody who blocked its author reaches him without his own mention,
+  now and in the history; everybody else, the author included, sees it unchanged.
