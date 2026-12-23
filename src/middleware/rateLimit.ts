@@ -222,6 +222,10 @@ export const Limits = {
     // Asked as the user types, so generous per minute; bounded per day so the user table
     // cannot be walked a fragment at a time.
     UserSearchUser:   { scope: 'usearch-u', keyKind: 'user', perMinute: 30,  perDay: 600  } as const,
+    // Private messages (src/messages). Reading is opening the window, a conversation, and a mark
+    // per conversation looked at; sending has the global chat's own pace. By USER, as every write.
+    MessagesReadUser: { scope: 'dm-read-u', keyKind: 'user', perMinute: 60,  perDay: 3000 } as const,
+    MessagesSendUser: { scope: 'dm-send-u', keyKind: 'user', perMinute: 20,  perDay: 1000 } as const,
     LobbyCreateUser:  { scope: 'lcreate-u', keyKind: 'user', perMinute: 10,  perDay: 100  } as const,
     LobbyJoinUser:    { scope: 'ljoin-u',   keyKind: 'user', perMinute: 50,  perDay: 200  } as const,
     // The rooms list's per-host ping (GET /lobbies/radmin). A launcher asks every 10 s, only while

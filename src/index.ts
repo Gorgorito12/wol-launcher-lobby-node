@@ -29,6 +29,7 @@ import { registerStatsRest } from './stats/rest';
 import { registerTournamentsRest } from './tournaments/rest';
 import { registerTeamsRest } from './teams/rest';
 import { registerUsersRest } from './users/rest';
+import { registerMessagesRest, scheduleMessagesPurge } from './messages/rest';
 import { registerAchievementsRest } from './achievements/rest';
 import { sweepStaleTournaments } from './tournaments/sweep';
 import { maybePostMonthlyHighlights } from './stats/highlightsAnnounce';
@@ -216,6 +217,7 @@ async function main(): Promise<void> {
     registerTournamentsRest(app, ctx);
     registerTeamsRest(app, ctx);
     registerUsersRest(app, ctx);
+    registerMessagesRest(app, ctx);
     registerAchievementsRest(app, ctx);
     registerMatchmakingRest(app, ctx);
 
@@ -323,10 +325,13 @@ async function main(): Promise<void> {
     // moments the lazy trigger looks, since the server has no timers.
     void maybePostMonthlyHighlights(ctx, app.log);
 
+    const messagesPurge = scheduleMessagesPurge(ctx, app.log);
+
     // ----- Graceful shutdown -----
     const shutdown = async (signal: string): Promise<void> => {
         app.log.info(`Received ${signal}, shutting down...`);
         try { clearTimeout(orphanSweep); } catch { /* ignore */ }
+        try { clearInterval(messagesPurge); } catch { /* ignore */ }
         try { await app.close(); } catch { /* ignore */ }
         try { kv.stopSweepLoop(); } catch { /* ignore */ }
         try { db.close(); } catch { /* ignore */ }

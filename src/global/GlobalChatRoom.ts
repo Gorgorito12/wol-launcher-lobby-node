@@ -12,6 +12,7 @@ import { badgeModes, type BadgeMode } from '../users/badgeMode';
 import { MatchesChangedBatcher } from './matchesChanged';
 import { forgetLobbyLists, LobbiesChangedBatcher, setLobbiesChangedSink } from './lobbiesChanged';
 import type { Matchmaker, MmTransport } from '../matchmaking/Matchmaker';
+import { validMentions } from './mentions';
 
 /**
  * Process-wide GLOBAL chat room — a single instance for the whole
@@ -33,14 +34,15 @@ import type { Matchmaker, MmTransport } from '../matchmaking/Matchmaker';
  *     500-char cap, reusing the <c>LobbyRoom</c> anti-flood approach.
  *
  * Wire protocol (JSON frames):
- *   client → server : hello {token}, chat {body}, invite {target_user_id, lobby_id}, ping
+ *   client → server : hello {token}, chat {body, mentions?}, invite {target_user_id, lobby_id}, ping
  *   server → client, to everybody:
  *                     chat {line}, presence {online, onlineUsers}, lobby_created {lobby},
  *                     matches_changed {matchIds, userIds}, lobbies_changed {}
  *   server → client, to the user concerned:
  *                     global_state {history, online, onlineUsers}, invite {from, lobbyId,
  *                     roomName, modId}, invite_sent {login}, match_rated {...},
- *                     tournament_update {...}, team_invite {...}, error {code, message}, pong
+ *                     tournament_update {...}, team_invite {...}, direct_message {message, from},
+ *                     error {code, message}, pong
  *
  * A token that does not verify (expired, or signed with a key the server no longer has) gets
  * `error invalid_token` and a 4003 close. The launcher signs the player out on it; it used to
@@ -75,6 +77,8 @@ interface ChatLine {
     avatarUrl: string | null;
     body: string;
     at: number;
+    /** Ids the line names with "@"; absent when it names nobody. An older launcher ignores it. */
+    mentions?: string[];
 }
 
 const IDLE_KICK_AFTER_MS = 90 * 1000;
@@ -664,10 +668,23 @@ export class GlobalChatRoom implements MmTransport {
             body,
             at: now,
         };
+        const mentions = validMentions(frame.mentions, body, (id) => this.loginOf(id));
+        if (mentions.length > 0) line.mentions = mentions;
         this.chatRing.push(line);
         const max = ctx.config.globalChatHistory;
         while (this.chatRing.length > max) this.chatRing.shift();
         this.broadcast({ type: 'chat', line }, null);
+    }
+
+    /** The name of somebody who is here or wrote lately; nobody else can be mentioned. */
+    private loginOf(userId: string): string | undefined {
+        for (const a of this.attached.values()) if (a.userId === userId) return a.login;
+        return this.chatRing.find((l) => l.userId === userId)?.login;
+    }
+
+    /** Whether this player is timed out for spamming. Private messages ask it too. */
+    isMuted(userId: string): boolean {
+        return (this.mutedUntilByUser.get(userId) ?? 0) > Date.now();
     }
 
     /**
