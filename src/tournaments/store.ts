@@ -54,6 +54,11 @@ export interface TournamentRow {
     visibility: TournamentVisibility;
     /** Set only on a private tournament. Never put in a payload a stranger can read. */
     invite_code: string | null;
+    /** When it is due to start, UTC, and what its organiser wrote (migration 0040). */
+    starts_at: string | null;
+    note: string | null;
+    /** When the players' last badges were written down: on finishing. See finish.ts. */
+    final_ratings_at: string | null;
 }
 
 export interface EntrantRow {
@@ -431,11 +436,14 @@ export interface TournamentListRow {
     visibility: TournamentVisibility;
     created_at: string;
     last_activity_at: string;
+    starts_at: string | null;
+    finished_at: string | null;
 }
 
 export const LIST_COLUMNS = `
     t.id, t.name, t.mod_id, t.owner_user_id, t.format, t.team_source, t.entry_mode,
     t.status, t.capacity, t.confirmed_count, t.created_at, t.last_activity_at, t.visibility,
+    t.starts_at, t.finished_at,
     (SELECT ${USER_DISPLAY_NAME_SQL} FROM users u WHERE u.id = t.owner_user_id) AS owner_name,
     (SELECT COUNT(*) FROM tournament_entrants e
       WHERE e.tournament_id = t.id
@@ -531,10 +539,15 @@ export async function listMine(db: Db, userId: string): Promise<TournamentListRo
  *
  * `alert` is 'play' when both sides are known and no room exists, or the room is the player's own,
  * and 'join' when the rival opened it. A room is the open lobby bound to that bracket slot, the
- * same test the tournament detail draws.
+ * same test the tournament detail draws. `round` is the round of that match, so the list can say
+ * which one is waiting.
  */
 export const MY_ENTRIES_SQL =
-    `SELECT e.tournament_id,
+    `SELECT e.tournament_id, t.bracket_size,
+            (SELECT MIN(tm.round) FROM tournament_matches tm
+              WHERE tm.tournament_id = e.tournament_id AND tm.status = 'pending'
+                AND (tm.entrant1_id = e.id OR tm.entrant2_id = e.id)
+                AND tm.entrant1_id IS NOT NULL AND tm.entrant2_id IS NOT NULL) AS round,
             (SELECT CASE WHEN l.id IS NOT NULL AND l.host_user_id <> ? THEN 'join' ELSE 'play' END
                FROM tournament_matches tm
                LEFT JOIN lobbies l ON l.tournament_match_id = tm.id AND l.status <> 'closed'
@@ -554,11 +567,20 @@ export const MY_ENTRIES_SQL =
 export interface MyEntryRow {
     tournament_id: string;
     alert: 'play' | 'join' | null;
+    /** The round of the match that waits, and how many the bracket has; null when none waits. */
+    round: number | null;
+    rounds_total: number | null;
 }
 
 export async function listMyEntries(db: Db, userId: string): Promise<MyEntryRow[]> {
-    const r = await db.prepare(MY_ENTRIES_SQL).bind(userId, userId).all<MyEntryRow>();
-    return r.results ?? [];
+    const r = await db.prepare(MY_ENTRIES_SQL).bind(userId, userId)
+        .all<Omit<MyEntryRow, 'rounds_total'> & { bracket_size: number | null }>();
+    return (r.results ?? []).map((e) => ({
+        tournament_id: e.tournament_id,
+        alert: e.alert,
+        round: e.round,
+        rounds_total: e.round !== null && e.bracket_size ? Math.log2(e.bracket_size) : null,
+    }));
 }
 
 /**
@@ -722,17 +744,57 @@ export async function recordMatchGame(
     ).bind(tournamentMatchId, matchId, gameNo, winnerEntrantId).run();
 }
 
+/**
+ * Mark a running tournament finished. Whether it was THIS call that did it: the final can be
+ * reported twice, and what happens once on finishing hangs from the answer. Only
+ * `closeTournament` (finish.ts) calls it.
+ */
 export async function finishTournament(
     db: Db,
     tournamentId: string,
     championEntrantId: string | null,
-): Promise<void> {
-    await db.prepare(
+): Promise<boolean> {
+    const r = await db.prepare(
         `UPDATE tournaments
             SET status = 'finished', finished_at = datetime('now'),
                 last_activity_at = datetime('now'), winner_entrant_id = ?
           WHERE id = ? AND status = 'running'`,
     ).bind(championEntrantId, tournamentId).run();
+    return r.changes > 0;
+}
+
+/** Write down the badges of a finished tournament, over any left by a final since voided. */
+export async function saveFinalRatings(
+    db: Db,
+    tournamentId: string,
+    final: ReadonlyMap<string, { rank: number; rating: number }>,
+): Promise<void> {
+    const mine = `entrant_id IN (SELECT id FROM tournament_entrants WHERE tournament_id = ?)`;
+    await db.batch([
+        db.prepare(
+            `UPDATE tournament_entrant_members SET final_rating = NULL, final_rank = NULL WHERE ${mine}`,
+        ).bind(tournamentId),
+        ...[...final].map(([userId, f]) => db.prepare(
+            `UPDATE tournament_entrant_members SET final_rating = ?, final_rank = ?
+              WHERE user_id = ? AND ${mine}`,
+        ).bind(f.rating, f.rank, userId, tournamentId)),
+        db.prepare(`UPDATE tournaments SET final_ratings_at = datetime('now') WHERE id = ?`)
+            .bind(tournamentId),
+    ]);
+}
+
+/** The badges written down for one tournament, by player. `finalRatingsOf` is the way to read them. */
+export async function loadFinalRatings(
+    db: Db,
+    tournamentId: string,
+): Promise<Map<string, { rank: number; rating: number }>> {
+    const r = await db.prepare(
+        `SELECT m.user_id, m.final_rank, m.final_rating
+           FROM tournament_entrant_members m
+           JOIN tournament_entrants e ON e.id = m.entrant_id
+          WHERE e.tournament_id = ? AND m.final_rank > 0 AND m.final_rating IS NOT NULL`,
+    ).bind(tournamentId).all<{ user_id: string; final_rank: number; final_rating: number }>();
+    return new Map((r.results ?? []).map((x) => [x.user_id, { rank: x.final_rank, rating: x.final_rating }]));
 }
 
 export interface NewTournament {
@@ -748,17 +810,22 @@ export interface NewTournament {
     visibility?: TournamentVisibility;
     /** Required for a private tournament, ignored for a public one. */
     inviteCode?: string | null;
+    /** As `readStartsAt` and `readNote` (schedule.ts) give them. */
+    startsAt?: string | null;
+    note?: string | null;
 }
 
 export async function insertTournament(db: Db, t: NewTournament): Promise<void> {
     await db.prepare(
         `INSERT INTO tournaments (id, name, mod_id, owner_user_id, format, team_source,
-                                  entry_mode, capacity, status, visibility, invite_code)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`,
+                                  entry_mode, capacity, status, visibility, invite_code,
+                                  starts_at, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
     ).bind(
         t.id, t.name, t.modId, t.ownerUserId, t.format, t.teamSource, t.entryMode, t.capacity,
         t.visibility === 'private' ? 'private' : 'public',
         t.visibility === 'private' ? (t.inviteCode ?? null) : null,
+        t.startsAt ?? null, t.note ?? null,
     ).run();
 }
 
@@ -947,13 +1014,18 @@ export async function deleteManager(
 export async function updateTournamentSettings(
     db: Db,
     tournamentId: string,
-    fields: { name?: string; capacity?: number; entryMode?: 'open' | 'approval' },
+    fields: {
+        name?: string; capacity?: number; entryMode?: 'open' | 'approval';
+        startsAt?: string | null; note?: string | null;
+    },
 ): Promise<void> {
     const sets: string[] = [];
     const binds: unknown[] = [];
     if (fields.name !== undefined) { sets.push('name = ?'); binds.push(fields.name); }
     if (fields.capacity !== undefined) { sets.push('capacity = ?'); binds.push(fields.capacity); }
     if (fields.entryMode !== undefined) { sets.push('entry_mode = ?'); binds.push(fields.entryMode); }
+    if (fields.startsAt !== undefined) { sets.push('starts_at = ?'); binds.push(fields.startsAt); }
+    if (fields.note !== undefined) { sets.push('note = ?'); binds.push(fields.note); }
     if (sets.length === 0) return;
     await db.prepare(
         `UPDATE tournaments SET ${sets.join(', ')}, last_activity_at = datetime('now') WHERE id = ?`,

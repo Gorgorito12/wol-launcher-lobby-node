@@ -8,6 +8,7 @@ import { isInPlacement } from '../elo/placement';
 import { presenceFor } from '../elo/placementPrivacy';
 import type { AppContext } from '../context';
 import { ladderRanks } from '../stats/rest';
+import type { RivalNotice } from '../tournaments/turns';
 import { badgeModes, type BadgeMode } from '../users/badgeMode';
 import { MatchesChangedBatcher } from './matchesChanged';
 import { forgetLobbyLists, LobbiesChangedBatcher, setLobbiesChangedSink } from './lobbiesChanged';
@@ -43,7 +44,7 @@ import { rememberHostInvite } from '../lobbies/friendsOnly';
  *   server → client, to the user concerned:
  *                     global_state {history, online, onlineUsers}, invite {from, lobbyId,
  *                     roomName, modId}, invite_sent {login}, match_rated {...},
- *                     tournament_update {...}, team_invite {...}, direct_message {message, from},
+ *                     tournament_update {...}, tournament_changed {...}, team_invite {...}, direct_message {message, from},
  *                     friend_update {user, state}, error {code, message}, pong
  *
  * A player who chose to appear offline (users.appear_offline, migration 0038) is in neither
@@ -535,8 +536,16 @@ export class GlobalChatRoom implements MmTransport {
         round?: number | null;
         roundsTotal?: number | null;
         lobbyId?: string | null;
-        /** Who to tell, and per user whether they won — null when it does not apply. */
-        perUser: ReadonlyMap<string, { youWon: boolean | null }>;
+        /**
+         * Who to tell. Per user: whether they won, who they play (`match_ready`, `room_opened`) and
+         * whether it was the rival who opened the room, and not somebody of their own team. Null
+         * when it does not apply.
+         */
+        perUser: ReadonlyMap<string, {
+            youWon: boolean | null;
+            rival?: RivalNotice;
+            openedByRival?: boolean;
+        }>;
     }): void {
         try {
             for (const [ws, attached] of this.attached) {
@@ -552,9 +561,25 @@ export class GlobalChatRoom implements MmTransport {
                     rounds_total: notice.roundsTotal ?? null,
                     lobby_id: notice.lobbyId ?? null,
                     you_won: mine.youWon,
+                    rival: mine.rival ?? null,
+                    opened_by_rival: mine.openedByRival ?? null,
                 });
             }
         } catch { /* a bracket that cannot be announced has still advanced */ }
+    }
+
+    /**
+     * A tournament changed in a way there is nothing to say about (its organiser cancelled it): the
+     * players' launchers read it again, in silence. A frame of its own, and not a new `kind` of the
+     * one above: an installed launcher shows a card for any kind, and ignores a type it doesn't know.
+     */
+    announceTournamentChanged(tournamentId: string, userIds: readonly string[]): void {
+        try {
+            const them = new Set(userIds);
+            for (const [ws, attached] of this.attached) {
+                if (them.has(attached.userId)) this.send(ws, { type: 'tournament_changed', tournament_id: tournamentId });
+            }
+        } catch { /* they see it the next time they look */ }
     }
 
     /**

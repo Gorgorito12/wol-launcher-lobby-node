@@ -45,7 +45,7 @@ for (const entrants of [17, 32, 33, 64]) {
 test('a list row and the detail both say the limit', () => {
     const rest = readFileSync('src/tournaments/rest.ts', 'utf8');
     // The list payload also says the server knows private tournaments (2026-11-13).
-    assert.match(rest, /payload = \{ tournaments: rows\.map\(listView\), max_capacity: offeredMax\(\), private_tournaments: true, live_view: true, visibility_editable: true \}/);
+    assert.match(rest, /payload = \{ tournaments: rows\.map\(listView\), max_capacity: offeredMax\(\), private_tournaments: true, live_view: true, visibility_editable: true, schedule: true \}/);
     // The list payload, every list row and the detail.
     assert.equal((rest.match(/max_capacity: offeredMax\(\),/g) ?? []).length, 3);
 });

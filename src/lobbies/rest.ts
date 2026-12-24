@@ -312,6 +312,8 @@ export async function buildLobbyList(ctx: AppContext): Promise<unknown> {
             members: members?.get(r.id)?.map((m) => ({
                 ...shown({ id: m.user_id, login: m.login, name: m.name, avatar: m.avatar, badge_mode: m.badge_mode }),
                 role: m.role,
+                // 1 or 2 in a team room, for the two sides of a match under way. Additive.
+                team: m.team === 1 || m.team === 2 ? m.team : null,
             })),
         })),
         // GET /lobbies/:id/live exists: "See match" may open the read-only window. A 404 there

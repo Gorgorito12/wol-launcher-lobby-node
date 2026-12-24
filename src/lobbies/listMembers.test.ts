@@ -13,7 +13,7 @@ import { resetRatingPrivacyForTests, setRatingPrivate } from '../elo/ratingPriva
 import { buildLobbyList } from './rest';
 import { listMembersSql, membersByRoom } from './listMembers';
 
-interface Shown { id: string; display_name: string; role?: string; rating?: number; games_played?: number; in_placement?: boolean }
+interface Shown { id: string; display_name: string; role?: string; team?: number | null; rating?: number; games_played?: number; in_placement?: boolean }
 interface Listed { id: string; host: Shown; members?: Shown[] }
 
 function freshDb(): Db {
@@ -74,9 +74,18 @@ test('the host is told the same way inside his room as beside it', async () => {
     const db = freshDb();
     room(db, 'r1', [['host', 'player']]);
     const [{ host, members }] = await list(db);
-    const { role, ...same } = members![0];
+    const { role, team, ...same } = members![0];
     assert.equal(role, 'player');
+    assert.equal(team, null);
     assert.deepEqual(same, host);
+});
+
+test('a team room says which side everybody is on', async () => {
+    const db = freshDb();
+    room(db, 'r1', [['host', 'player'], ['guest', 'player'], ['caster', 'spectator']]);
+    db.raw().prepare(`UPDATE lobby_members SET team = CASE user_id WHEN 'host' THEN 1 WHEN 'guest' THEN 2 END`).run();
+    const [{ members }] = await list(db);
+    assert.deepEqual(members!.map((m) => m.team), [1, 2, null]);
 });
 
 test('nobody from the room of a private tournament is listed', async () => {

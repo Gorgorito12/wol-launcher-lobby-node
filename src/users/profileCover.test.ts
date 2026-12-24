@@ -10,7 +10,7 @@ import { Db } from '../db';
 import { KvStore } from '../kv';
 import { HttpError } from '../lib/errors';
 import type { AppContext } from '../context';
-import { parseProfileCover, profileCover, warIds } from './profileCover';
+import { coverFields, parseProfileCover, profileCover, warIds } from './profileCover';
 import { registerUsersRest } from './rest';
 
 function freshDb(): Db {
@@ -39,11 +39,13 @@ function appOf(db: Db): FastifyInstance {
     return app;
 }
 
-test('a cover is a war of the catalogue, or auto', () => {
+test('a cover is a war of the catalogue, a mod, or auto', () => {
     assert.equal(parseProfileCover('auto'), 'auto');
     assert.equal(parseProfileCover('war_pacific'), 'war_pacific');
+    for (const mod of ['mod:wol', 'mod:aoe3-tad', 'mod:aoe1-hd-edition']) assert.equal(parseProfileCover(mod), mod);
     // 'war_chiefs' is a medal, but not of a war: it has no painting.
-    for (const bad of ['war_chiefs', 'war_nothing', 'first_blood', '', null, undefined, 1, {}]) {
+    for (const bad of ['war_chiefs', 'war_nothing', 'first_blood', '', null, undefined, 1, {},
+        'mod:', 'mod: wol', 'mod:../wol', 'mod:WOL', 'mod:wol\n', `mod:${'a'.repeat(65)}`, 'wol']) {
         assert.equal(parseProfileCover(bad), null, `accepted ${JSON.stringify(bad)}`);
     }
     assert.equal(warIds().length, 16);
@@ -97,9 +99,30 @@ test('a medal taken back takes its cover with it', async () => {
     assert.deepEqual(await profileCover(db, 'ana'), { chosen: 'auto', shown: 'war_crimean', won: ['war_crimean'] });
 });
 
-test('the standing carries the cover, and a private rating keeps it from everybody else', () => {
-    // A cover says which medal its owner holds, and a private rating hides his medals.
-    const src = readFileSync('src/matches/rest.ts', 'utf8');
-    assert.match(src, /const cover = ownerPrivate && !self \? null : await profileCover\(ctx\.db, userId\)/);
-    assert.match(src, /profile_covers_won: self \? cover\?\.won : undefined/);
+test('the picture of a mod takes no medal, and stays when wars are won', async () => {
+    const db = freshDb();
+    const app = appOf(db);
+    const send = (cover: unknown) => app.inject({ method: 'POST', url: '/me/profile-cover', payload: { profile_cover: cover } });
+    assert.deepEqual((await send('mod:hundred-days')).json(), { profile_cover: 'mod:hundred-days', profile_cover_shown: 'mod:hundred-days' });
+    win(db, 'war_pacific', '2026-10-01T00:00:00Z');
+    assert.deepEqual(await profileCover(db, 'ana'), { chosen: 'mod:hundred-days', shown: 'mod:hundred-days', won: ['war_pacific'] });
+});
+
+test('THE ONE THAT MATTERS: a private rating keeps a painting from everybody else, and not a mod', () => {
+    // A painting says which medal its owner holds, and a private rating hides their medals.
+    const war = { chosen: 'war_pacific', shown: 'war_pacific', won: ['war_pacific'] };
+    const mod = { chosen: 'mod:wol', shown: 'mod:wol', won: ['war_pacific'] };
+    const none = { chosen: 'auto', shown: null, won: [] };
+    const others = (cover: typeof war | typeof none, ownerPrivate: boolean) => coverFields(cover, { self: false, ownerPrivate });
+    assert.deepEqual(others(war, false), { profile_cover_shown: 'war_pacific' });
+    assert.deepEqual(others(none, false), { profile_cover_shown: null });
+    assert.deepEqual(others(mod, true), { profile_cover_shown: 'mod:wol' });
+    // Left out, never null: null would say that no war was won.
+    assert.deepEqual(others(war, true), {});
+    assert.deepEqual(others(none, true), {});
+    assert.deepEqual(coverFields(war, { self: true, ownerPrivate: true }), {
+        profile_cover_shown: 'war_pacific', profile_cover: 'war_pacific', profile_covers_won: ['war_pacific'], profile_cover_mods: true,
+    });
+    assert.deepEqual(coverFields(null, { self: true, ownerPrivate: false }), {});
+    assert.match(readFileSync('src/matches/rest.ts', 'utf8'), /\.\.\.coverFields\(cover, \{ self, ownerPrivate \}\)/);
 });

@@ -1,9 +1,10 @@
 /**
- * The painting behind a player's name on their profile (design 140, migration 0039).
+ * The picture behind a player's name on their profile (designs 140 and 153, migration 0039).
  *
  * <p>A cover is the painting of a war, named by the id of that war's medal, and only a player who
- * won the medal may wear it. The launcher owns the pictures: the server stores an id and says which
- * one is worn, so a war added to the catalogue needs nothing here.</p>
+ * won the medal may wear it; or the picture of a mod, `mod:<id>`, which anybody may. The launcher
+ * owns the pictures: the server stores an id and says which one is worn, so a war or a mod added to
+ * the catalogue needs nothing here.</p>
  */
 import type { Db } from '../db';
 import { WOL_SET } from '../achievements/catalog';
@@ -21,10 +22,19 @@ export function warIds(): string[] {
         .map((d) => d.id);
 }
 
+/** The server does not know the catalogue of mods, so it checks the shape of the id and no more: a
+ * launcher that does not know the mod draws its usual picture. */
+const MOD_COVER = /^mod:[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** A mod's picture: it takes no medal, and says nothing about its owner. */
+export function isModCover(cover: string | null | undefined): boolean {
+    return typeof cover === 'string' && MOD_COVER.test(cover);
+}
+
 /** Strict: what the endpoint accepts. Anything else is a 400, never a silent fallback. */
 export function parseProfileCover(raw: unknown): string | null {
     if (raw === COVER_AUTO) return COVER_AUTO;
-    return typeof raw === 'string' && warIds().includes(raw) ? raw : null;
+    return typeof raw === 'string' && (isModCover(raw) || warIds().includes(raw)) ? raw : null;
 }
 
 /** The wars this player has won, the latest first. A revoked medal is not one of them. */
@@ -40,9 +50,9 @@ export async function wonWars(db: Db, userId: string): Promise<string[]> {
 }
 
 export interface ProfileCover {
-    /** What the player chose: 'auto' or a war. A war no longer won reads as 'auto'. */
+    /** What the player chose: 'auto', a war or a mod. A war no longer won reads as 'auto'. */
     chosen: string;
-    /** The war whose painting is drawn, or null while they have won none. */
+    /** The war or the mod whose picture is drawn, or null for 'auto' with no war won. */
     shown: string | null;
     /** Every war they may choose. */
     won: string[];
@@ -55,6 +65,26 @@ export async function profileCover(db: Db, userId: string): Promise<ProfileCover
     if (!row) return null;
     const won = await wonWars(db, userId);
     const stored = row.profile_cover ?? COVER_AUTO;
-    const chosen = won.includes(stored) ? stored : COVER_AUTO;
+    const chosen = isModCover(stored) || won.includes(stored) ? stored : COVER_AUTO;
     return { chosen, shown: chosen === COVER_AUTO ? won[0] ?? null : chosen, won };
+}
+
+/**
+ * The fields of a standing about its owner's cover. What they chose and what they may choose are for
+ * themselves. A painting says which medal its owner holds, and a private rating hides their medals:
+ * then it is left out for everybody else, and so is having none. A mod's picture says nothing of the
+ * sort, and stays.
+ */
+export function coverFields(cover: ProfileCover | null, who: { self: boolean; ownerPrivate: boolean }) {
+    if (!cover) return {};
+    if (who.self) {
+        return {
+            profile_cover_shown: cover.shown,
+            profile_cover: cover.chosen,
+            profile_covers_won: cover.won,
+            // This server takes 'mod:<id>'. An older one answers it with a 400.
+            profile_cover_mods: true,
+        };
+    }
+    return who.ownerPrivate && !isModCover(cover.shown) ? {} : { profile_cover_shown: cover.shown };
 }

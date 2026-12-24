@@ -12,7 +12,7 @@ import { requireAuth } from '../middleware/auth';
 import { userRateLimit, Limits } from '../middleware/rateLimit';
 import type { AppContext } from '../context';
 import { hasTeamPlace, parseBadgeMode } from './badgeMode';
-import { COVER_AUTO, parseProfileCover, profileCover, wonWars } from './profileCover';
+import { COVER_AUTO, isModCover, parseProfileCover, profileCover, wonWars } from './profileCover';
 import { parseSearchQuery, USER_SEARCH_SQL, userSearchParams } from './search';
 import { setRatingPrivate } from '../elo/ratingPrivacy';
 import { invalidateMatchStatsCaches } from '../stats/rest';
@@ -54,14 +54,14 @@ export function registerUsersRest(app: FastifyInstance, ctx: AppContext): void {
         return { badge_mode: mode };
     });
 
-    // POST /me/profile-cover { profile_cover } - 'auto' or a war the player has won (0039).
+    // POST /me/profile-cover { profile_cover } - 'auto', a war the player has won, or 'mod:<id>' (0039).
     app.post('/me/profile-cover', {
         preHandler: [requireAuth(), userRateLimit(ctx, Limits.ProfileCoverUser)],
     }, async (req) => {
         const body = (req.body ?? {}) as { profile_cover?: unknown };
         const cover = parseProfileCover(body.profile_cover);
-        if (!cover) throw Errors.BadRequest("profile_cover must be 'auto' or the id of a war.");
-        if (cover !== COVER_AUTO && !(await wonWars(ctx.db, req.userId!)).includes(cover)) {
+        if (!cover) throw Errors.BadRequest("profile_cover must be 'auto', the id of a war or 'mod:<id>'.");
+        if (cover !== COVER_AUTO && !isModCover(cover) && !(await wonWars(ctx.db, req.userId!)).includes(cover)) {
             throw Errors.ProfileCoverLocked();
         }
         await ctx.db.prepare('UPDATE users SET profile_cover = ? WHERE id = ?')

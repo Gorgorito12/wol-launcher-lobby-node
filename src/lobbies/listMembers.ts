@@ -12,6 +12,7 @@ export interface ListedMember {
     lobby_id: string;
     user_id: string;
     role: 'player' | 'spectator';
+    team: number | null;
     login: string;
     name: string;
     avatar: string | null;
@@ -20,7 +21,7 @@ export interface ListedMember {
 
 /** By room and then in the order they joined, which is the order a host change follows. */
 export const listMembersSql = (rooms: number): string =>
-    `SELECT lm.lobby_id, lm.user_id, lm.role, u.discord_username AS login, u.display_name AS name,
+    `SELECT lm.lobby_id, lm.user_id, lm.role, lm.team, u.discord_username AS login, u.display_name AS name,
             u.avatar_url AS avatar, u.badge_mode
        FROM lobby_members lm JOIN users u ON u.id = lm.user_id
       WHERE lm.lobby_id IN (${Array.from({ length: rooms }, () => '?').join(', ')})

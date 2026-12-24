@@ -67,9 +67,11 @@ import {
     invalidateTournament, readDetailCache, readListCache, writeDetailCache, writeListCache,
 } from './cache';
 import { ladderRanks } from '../stats/rest';
-import { mayDelete } from './lifecycle';
+import { isTerminal, mayDelete } from './lifecycle';
 import { readCode } from './inviteCode';
-import { noteTournamentFinished } from '../achievements/hooks';
+import { closeTournament, finalRatingsOf, ladderOf } from './finish';
+import { readNote, readStartsAt } from './schedule';
+import { announceDecided, announceTurns, justDecided, newlyReady, rivalsIn } from './turns';
 
 // ---------------------------------------------------------------- bounds
 
@@ -132,8 +134,8 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
             // and a launcher against an older server, which sends none, keeps asking for 16.
             // private_tournaments: this server understands `visibility` and invite codes, so a
             // launcher may offer them. Absent on an older server, which would make a private
-            // request public in silence.
-            payload = { tournaments: rows.map(listView), max_capacity: offeredMax(), private_tournaments: true, live_view: true, visibility_editable: true };
+            // request public in silence. schedule: it keeps a date and a note.
+            payload = { tournaments: rows.map(listView), max_capacity: offeredMax(), private_tournaments: true, live_view: true, visibility_editable: true, schedule: true };
             writeListCache(payload, now);
         }
 
@@ -211,6 +213,7 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
         const body = (req.body ?? {}) as {
             name?: unknown; mod_id?: unknown; format?: unknown;
             team_source?: unknown; entry_mode?: unknown; capacity?: unknown; visibility?: unknown;
+            starts_at?: unknown; note?: unknown;
         };
 
         const name = typeof body.name === 'string' ? body.name.trim().slice(0, NAME_MAX) : '';
@@ -224,6 +227,8 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
             body.team_source ?? 'solo', ['solo', 'registered', 'adhoc', 'draft'], 'team_source');
         const entryMode = readEnum(body.entry_mode ?? 'open', ['open', 'approval'] as const, 'entry_mode');
         const visibility = readEnum(body.visibility ?? 'public', ['public', 'private'] as const, 'visibility');
+        const startsAt = readStartsAt(body.starts_at, Date.now()) ?? null;
+        const note = readNote(body.note) ?? null;
 
         if (!teamSourceAllowed(format, teamSource)) {
             throw Errors.BadRequest(`team_source ${teamSource} is not valid for a ${format}`);
@@ -247,6 +252,7 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
             id, name, modId, ownerUserId: userId,
             format, teamSource, entryMode, capacity: clampOffered(body.capacity),
             visibility, inviteCode: visibility === 'private' ? await freshInviteCode(ctx) : null,
+            startsAt, note,
         });
         invalidate(id);
 
@@ -445,10 +451,8 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
 
         // The opponent has no reason to look. Everyone on the match except the person who
         // just opened it gets told; they can see the room on their own screen.
-        const sides = [
-            ...(await memberIdsOf(ctx, m.entrant1Id)),
-            ...(await memberIdsOf(ctx, m.entrant2Id)),
-        ].filter((u) => u !== userId);
+        const rivals = (await rivalsIn(ctx, t, [m])).get(mid) ?? new Map();
+        const mine = rivals.get(userId)?.entrant_id;
         ctx.globalChat.announceTournamentUpdate({
             kind: 'room_opened',
             tournamentId: t.id,
@@ -457,7 +461,9 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
             round: m.round,
             roundsTotal: rounds,
             lobbyId: created.id,
-            perUser: new Map(sides.map((u) => [u, { youWon: null }])),
+            // Whoever plays the same side as the opener is told that it was not the rival.
+            perUser: new Map([...rivals].filter(([u]) => u !== userId).map(([u, rival]) =>
+                [u, { youWon: null, rival, openedByRival: rival.entrant_id !== mine }])),
         });
 
         return reply.code(201).send({ ...created, host_user_id: userId, existing: false });
@@ -470,12 +476,21 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
     }, async (req) => {
         const id = paramId(req, 'id');
         const t = (await store.getTournament(ctx.db, id))!;
-        if (t.status === 'running' || t.status === 'finished') {
+        const body = (req.body ?? {}) as {
+            name?: unknown; capacity?: unknown; entry_mode?: unknown; starts_at?: unknown; note?: unknown;
+        };
+
+        // The note is for the players, who go on reading it while they play. Everything else stands
+        // from the moment the bracket is drawn, and nothing changes in a tournament that is over.
+        const onlyNote = body.note !== undefined && body.name === undefined && body.capacity === undefined
+            && body.entry_mode === undefined && body.starts_at === undefined;
+        if (t.status === 'finished' || (t.status === 'running' && !onlyNote)) {
             throw Errors.Conflict('The bracket has already been drawn.');
         }
-
-        const body = (req.body ?? {}) as { name?: unknown; capacity?: unknown; entry_mode?: unknown };
-        const fields: { name?: string; capacity?: number; entryMode?: 'open' | 'approval' } = {};
+        if (isTerminal(t.status) && (body.note !== undefined || body.starts_at !== undefined)) {
+            throw Errors.Conflict('This tournament is already over.');
+        }
+        const fields: Parameters<typeof store.updateTournamentSettings>[2] = {};
 
         if (body.name !== undefined) {
             const name = typeof body.name === 'string' ? body.name.trim().slice(0, NAME_MAX) : '';
@@ -495,9 +510,15 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
             fields.entryMode = readEnum(body.entry_mode, ['open', 'approval'] as const, 'entry_mode');
         }
 
+        const startsAt = readStartsAt(body.starts_at, Date.now());
+        if (startsAt !== undefined) fields.startsAt = startsAt;
+        const note = readNote(body.note);
+        if (note !== undefined) fields.note = note;
+
         await store.updateTournamentSettings(ctx.db, id, fields);
         invalidate(id);
-        return { ok: true, ...fields };
+        const { startsAt: _date, ...rest } = fields;
+        return { ok: true, ...rest, ...(startsAt !== undefined ? { starts_at: startsAt } : {}) };
     });
 
     app.post('/tournaments/:id/open', {
@@ -736,6 +757,7 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
         const ok = await store.setTournamentStatus(ctx.db, id, 'running', ['ready'], 'started_at');
         if (!ok) throw Errors.Conflict('The tournament is no longer ready to start.');
         invalidate(id);
+        await announceTurns(ctx, id, newlyReady([], matches));
 
         return { ok: true, rounds: roundsFor(entrants.length), matches: matches.length };
     });
@@ -759,11 +781,11 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
         if (!claimed) throw Errors.Conflict('That match has already been decided.');
 
         await store.applyMatchUpdates(ctx.db, result.updates.filter((u) => u.id !== mid));
-        if (result.tournamentDone) {
-            await store.finishTournament(ctx.db, id, result.championEntrantId);
-            void noteTournamentFinished(ctx, id);
-        }
+        if (result.tournamentDone) await closeTournament(ctx, id, result.championEntrantId, req.log);
         invalidate(id);
+        const after = await store.loadBracket(ctx.db, id);
+        await announceDecided(ctx, id, justDecided(bracket, after), req.userId!);
+        await announceTurns(ctx, id, newlyReady(bracket, after));
         return { ok: true, tournament_done: result.tournamentDone };
     });
 
@@ -863,12 +885,14 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
         // A disqualification can settle the FINAL (the other finalist wins it by walkover), and
         // nothing finished the tournament then: it sat 'running' with a champion in its last
         // match. Finish it the way a decided final is finished everywhere else.
-        const final = (await store.loadBracket(ctx.db, id)).find((m) => m.nextMatchId === null);
+        const after = await store.loadBracket(ctx.db, id);
+        const final = after.find((m) => m.nextMatchId === null);
         if (final?.winnerEntrantId && (final.status === 'done' || final.status === 'bye')) {
-            await store.finishTournament(ctx.db, id, final.winnerEntrantId);
-            void noteTournamentFinished(ctx, id);
+            await closeTournament(ctx, id, final.winnerEntrantId, req.log);
         }
         invalidate(id);
+        await announceDecided(ctx, id, justDecided(bracket, after), req.userId!);
+        await announceTurns(ctx, id, newlyReady(bracket, after));
         return { ok: true, matches_awarded: updates.length };
     });
 
@@ -1012,6 +1036,8 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
             ctx.rooms.close(lobbyId);
         }
         invalidate(id);
+        // Nobody has a match waiting there any more, and their launchers may be counting one.
+        ctx.globalChat.announceTournamentChanged(id, [...(await store.loadRosters(ctx.db, id)).values()].flat());
         return { ok: true, status: 'cancelled' };
     });
 }
@@ -1044,6 +1070,9 @@ function listView(t: store.TournamentListRow): Record<string, unknown> {
         visibility: t.visibility ?? 'public',
         created_at: t.created_at,
         last_activity_at: t.last_activity_at,
+        // Additive (2026-12-24), UTC like the two above. The note is only in the detail.
+        starts_at: t.starts_at ?? null,
+        finished_at: t.finished_at ?? null,
     };
 }
 
@@ -1142,18 +1171,21 @@ async function buildDetail(ctx: AppContext, id: string): Promise<unknown> {
     // the launcher can draw the same badge it draws everywhere else. 0 means not on the ladder yet
     // (being placed): sent as nothing, so no badge gives away a placement number. The rating goes
     // with the place because the badge is cut by ELO; whoever has a place has a public rating.
+    // A finished one carries the badges its players had that day, in the same fields, so an older
+    // launcher draws them too; `final_badges` says so to one that can put it in words.
     const teamLadder = t.format !== '1v1';
     const everyone = [...rosters.values()].flat().map((m) => m.user_id);
-    const ranks = await ladderRanks(ctx, everyone, teamLadder ? 'team' : 'default');
-    const ratings = await effectiveRatings(ctx.db, everyone, teamLadder ? 'team' : 'default')
+    const final = await finalRatingsOf(ctx.db, t);
+    const ranks = final ? null : await ladderRanks(ctx, everyone, ladderOf(t.format));
+    const ratings = final ? null : await effectiveRatings(ctx.db, everyone, ladderOf(t.format))
         .catch(() => new Map<string, EffectiveRating>());
     const withRank = (m: store.RosterMember) => {
-        const rank = ranks.get(m.user_id) ?? 0;
+        const rank = (final ? final.get(m.user_id)?.rank : ranks?.get(m.user_id)) ?? 0;
         return rank > 0
             ? {
                 ...m,
                 [teamLadder ? 'ladder_rank_team' : 'ladder_rank']: rank,
-                ladder_rating: ratings.get(m.user_id)?.rating,
+                ladder_rating: final ? final.get(m.user_id)?.rating : ratings?.get(m.user_id)?.rating,
             }
             : m;
     };
@@ -1215,6 +1247,10 @@ async function buildDetail(ctx: AppContext, id: string): Promise<unknown> {
         roster_size: rosterSizeFor(t.format),
         winner_entrant_id: t.winner_entrant_id,
         created_at: t.created_at,
+        starts_at: t.starts_at ?? null,
+        note: t.note ?? null,
+        finished_at: t.finished_at ?? null,
+        final_badges: final !== null,
         entrants: entrants.map((e) => ({
             id: e.id,
             kind: e.kind,

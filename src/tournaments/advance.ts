@@ -51,7 +51,8 @@ import { teamEvidenceForMatch } from '../matches/teamEvidence';
 import type { TournamentFormat } from './entrants';
 import * as store from './store';
 import { invalidateTournament } from './cache';
-import { noteTournamentFinished } from '../achievements/hooks';
+import { closeTournament } from './finish';
+import { newlyReady } from './turns';
 
 export interface AdvanceOutcome {
     tournamentId: string;
@@ -59,6 +60,8 @@ export interface AdvanceOutcome {
     winnerEntrantId: string;
     /** Everyone on either side, so the caller can push to exactly them. */
     notify: string[];
+    /** The matches this result left with both sides, so the caller can say whose turn it is. */
+    ready: BracketMatch[];
     tournamentDone: boolean;
 }
 
@@ -203,10 +206,7 @@ async function advanceLinked(
     await store.applyMatchUpdates(ctx.db, result.updates.filter((u) => u.id !== tournamentMatchId));
     await store.touch(ctx.db, tournamentId);
 
-    if (result.tournamentDone) {
-        await store.finishTournament(ctx.db, tournamentId, result.championEntrantId);
-        void noteTournamentFinished(ctx, tournamentId);
-    }
+    if (result.tournamentDone) await closeTournament(ctx, tournamentId, result.championEntrantId, log);
 
     log.info(
         { match_id: matchId, tournament_id: tournamentId, tournament_match_id: tournamentMatchId,
@@ -221,6 +221,7 @@ async function advanceLinked(
         tournamentMatchId,
         winnerEntrantId: verdict.winnerEntrantId,
         notify: [...side1, ...side2],
+        ready: newlyReady(bracket, await store.loadBracket(ctx.db, tournamentId)),
         tournamentDone: result.tournamentDone,
     };
 }

@@ -74,6 +74,8 @@ export interface StalenessInput {
     createdAt: string;
     /** SQLite `datetime('now')` text, stamped by every write that means somebody cares. */
     lastActivityAt: string | null;
+    /** When it is due to start, if its organiser said so. */
+    startsAt?: string | null;
 }
 
 /**
@@ -82,6 +84,9 @@ export interface StalenessInput {
  * A missing or unreadable `last_activity_at` falls back to `created_at` rather than to
  * "now": treating an unparseable timestamp as fresh would make a row immortal, which is
  * the exact failure this whole module exists to prevent.
+ *
+ * A tournament with a date waits for its day in silence, so it ages from that day when it is
+ * later: one announced six weeks ahead would otherwise be archived two weeks before starting.
  */
 export function isStale(t: StalenessInput, nowMs: number): boolean {
     if (isTerminal(t.status)) return false;
@@ -95,7 +100,8 @@ export function isStale(t: StalenessInput, nowMs: number): boolean {
     // undateable row is exactly the kind that would otherwise sit there for ever.
     if (stamp === null) return true;
 
-    return nowMs - stamp > days * DAY_MS;
+    const from = Math.max(stamp, sqliteTimestampToMs(t.startsAt) ?? 0);
+    return nowMs - from > days * DAY_MS;
 }
 
 /**
@@ -113,11 +119,19 @@ export function aliveWhereClause(alias = ''): string {
     return `(
         ${col('status')} IN ('finished','cancelled','abandoned')
         OR (${col('status')} = 'draft'
-            AND julianday('now') - julianday(${col('created_at')}) <= ${DRAFT_STALE_DAYS})
+            AND julianday('now') - ${agesFromSql(alias, true)} <= ${DRAFT_STALE_DAYS})
         OR (${col('status')} <> 'draft'
-            AND julianday('now') - julianday(COALESCE(${col('last_activity_at')}, ${col('created_at')}))
-                <= ${LIVE_STALE_DAYS})
+            AND julianday('now') - ${agesFromSql(alias, false)} <= ${LIVE_STALE_DAYS})
     )`;
+}
+
+/** The day a live tournament ages from: its last sign of life, or its own date when that is later. */
+function agesFromSql(alias: string, draft: boolean): string {
+    const col = (name: string) => (alias ? `${alias}.${name}` : name);
+    const stamp = draft
+        ? `julianday(${col('created_at')})`
+        : `julianday(COALESCE(${col('last_activity_at')}, ${col('created_at')}))`;
+    return `MAX(${stamp}, COALESCE(julianday(${col('starts_at')}), 0))`;
 }
 
 /**
@@ -133,10 +147,9 @@ export function staleWhereClause(alias = ''): string {
         ${col('status')} NOT IN ('finished','cancelled','abandoned')
         AND (
             (${col('status')} = 'draft'
-                AND julianday('now') - julianday(${col('created_at')}) > ${DRAFT_STALE_DAYS})
+                AND julianday('now') - ${agesFromSql(alias, true)} > ${DRAFT_STALE_DAYS})
             OR (${col('status')} <> 'draft'
-                AND julianday('now') - julianday(COALESCE(${col('last_activity_at')}, ${col('created_at')}))
-                    > ${LIVE_STALE_DAYS})
+                AND julianday('now') - ${agesFromSql(alias, false)} > ${LIVE_STALE_DAYS})
         )
     )`;
 }
@@ -257,7 +270,7 @@ export function dueForDeletionWhereClause(alias = ''): string {
     const col = (name: string) => (alias ? `${alias}.${name}` : name);
     return `(
         (${col('status')} = 'draft'
-            AND julianday('now') - julianday(${col('created_at')}) > ${DRAFT_STALE_DAYS})
+            AND julianday('now') - ${agesFromSql(alias, true)} > ${DRAFT_STALE_DAYS})
         OR (${col('status')} IN ('cancelled','abandoned')
             AND julianday('now') - julianday(${endedAtSql(alias)}) > ${UNPLAYED_KEEP_DAYS})
     ) AND NOT ${playedSql(alias)}`;
