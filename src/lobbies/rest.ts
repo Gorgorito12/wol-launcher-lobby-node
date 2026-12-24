@@ -17,6 +17,7 @@ import { ladderRanks } from '../stats/rest';
 import { normalizeBadgeMode } from '../users/badgeMode';
 import type { AppContext } from '../context';
 import { onLobbiesChanged } from '../global/lobbiesChanged';
+import { membersByRoom } from './listMembers';
 import { buildLive, clearLiveMemo, loadLiveLobby, mayWatch, memoGet, memoPut } from './live';
 import { getTournament, isManager } from '../tournaments/store';
 import { invitedByHost, mayEnterFriendsRoom } from './friendsOnly';
@@ -162,7 +163,7 @@ onLobbiesChanged(() => {
 });
 
 /** The public room list, exactly as GET /lobbies has always answered it. */
-async function buildLobbyList(ctx: AppContext): Promise<unknown> {
+export async function buildLobbyList(ctx: AppContext): Promise<unknown> {
     const rows = await ctx.db.prepare(
         LOBBY_LIST_SQL,
     ).bind().all<{
@@ -194,7 +195,10 @@ async function buildLobbyList(ctx: AppContext): Promise<unknown> {
     // The hosts' ladder positions, for the rank badge the rooms row draws in place of the
     // avatar. One query for the whole page, and absent (not 0) when it failed, so the
     // launcher draws no badge rather than a wrong one.
-    const hostIds = (rows.results ?? []).map((r) => r.host_user_id);
+    // Everybody inside each room, not only its host (2026-12-23): the row draws their faces.
+    const members = await membersByRoom(ctx.db, (rows.results ?? []).map((r) => r.id));
+    const hostIds = (rows.results ?? []).map((r) => r.host_user_id)
+        .concat([...(members?.values() ?? [])].flatMap((room) => room.map((m) => m.user_id)));
     const hostRanks = await ladderRanks(ctx, hostIds, 'default');
     // The team ladder too (design handoff 51b): a 2v2/3v3 room's row wears the host's TEAM
     // badge, and a casual room's row the badge the host chose.
@@ -214,6 +218,53 @@ async function buildLobbyList(ctx: AppContext): Promise<unknown> {
         hostSolo = null;
         hostTeam = null;
     }
+
+    // One player as anybody may see him, host or not. Somebody still being PLACED on a ladder is
+    // listed without that ladder's rating: this body is one cached answer for every reader, so
+    // nobody but him may get it, and he takes his own from his standing
+    // (src/elo/placementPrivacy.ts). Omitted, never null — the progress (`games_played`,
+    // `in_placement`) still says why.
+    const shown = (who: { id: string; login: string; name: string; avatar: string | null; badge_mode: string | null }) =>
+        publicRatingsFor(who.id, {
+            id: who.id,
+            discord_username: who.login,
+            display_name: who.name,
+            avatar_url: who.avatar,
+            // No row means UNRATED, and unrated is the starting rating — the
+            // server is the only side that can tell that apart from "I could not
+            // answer", because it ran the query. Sending null for it made the
+            // rooms list show no rating at all for everybody, since the ratings
+            // reset left nobody with a row.
+            //
+            // The comment here used to claim the launcher substituted this value
+            // itself. It does not: RatingDisplay.ShouldShow is `rating.HasValue`.
+            // Filling it in on the client would be wrong anyway — it cannot tell
+            // an unrated player from a server that did not send the field.
+            rating: hostSolo ? (hostSolo.get(who.id)?.rating ?? DEFAULT_RATING) : null,
+            // The deviation goes WITH it, and without it the rating is ambiguous: the
+            // client had no way to tell a 1500 nobody has played for from one somebody
+            // landed on, so both read the same. Same default as the rating, for the
+            // same reason — a player with no row is unrated, which is what the default means.
+            rd: hostSolo ? (hostSolo.get(who.id)?.rd ?? DEFAULT_RD) : null,
+            // Position on the 1v1 ladder; 0 = below the entry bar (MIN_DECIDED).
+            ladder_rank: hostRanks.get(who.id),
+            // The same three for the TEAM ladder, defaulted the same way: no row means
+            // unrated, which is what the defaults mean.
+            ladder_rank_team: hostTeamRanks.get(who.id),
+            rating_team: hostTeam ? (hostTeam.get(who.id)?.rating ?? DEFAULT_RATING) : null,
+            rd_team: hostTeam ? (hostTeam.get(who.id)?.rd ?? DEFAULT_RD) : null,
+            // Which badge he shows where the room does not decide it.
+            badge_mode: normalizeBadgeMode(who.badge_mode),
+            // Rated matches on each ladder, and whether he is still being placed:
+            // the launcher writes "in placement 3/10" where the rating would be (and his
+            // own launcher, its own number with a "?"). Omitted on failure.
+            games_played: hostSolo ? (hostSolo.get(who.id)?.games_played ?? 0) : undefined,
+            games_played_team: hostTeam ? (hostTeam.get(who.id)?.games_played ?? 0) : undefined,
+            in_placement: hostSolo
+                ? isInPlacement(hostSolo.get(who.id)?.games_played ?? 0, 'default') : undefined,
+            in_placement_team: hostTeam
+                ? isInPlacement(hostTeam.get(who.id)?.games_played ?? 0, 'team') : undefined,
+        });
 
     return {
         lobbies: (rows.results ?? []).map((r) => ({
@@ -252,50 +303,16 @@ async function buildLobbyList(ctx: AppContext): Promise<unknown> {
             // When the match under way began, for the row's "In game · 14 min". Only while it
             // is under way: started_at is kept after a cancelled game (migration 0021).
             started_at: r.status === 'in_game' ? (r.started_at ?? null) : null,
-            // A host still being PLACED on a ladder is listed without that ladder's rating:
-            // this body is one cached answer for every reader, so nobody but him may get it,
-            // and he takes his own from his standing (src/elo/placementPrivacy.ts). Omitted,
-            // never null — the progress (`games_played`, `in_placement`) still says why.
-            host: publicRatingsFor(r.host_user_id, {
-                id: r.host_user_id,
-                discord_username: r.host_login,
-                display_name: r.host_name,
-                avatar_url: r.host_avatar,
-                // No row means UNRATED, and unrated is the starting rating — the
-                // server is the only side that can tell that apart from "I could not
-                // answer", because it ran the query. Sending null for it made the
-                // rooms list show no rating at all for everybody, since the ratings
-                // reset left nobody with a row.
-                //
-                // The comment here used to claim the launcher substituted this value
-                // itself. It does not: RatingDisplay.ShouldShow is `rating.HasValue`.
-                // Filling it in on the client would be wrong anyway — it cannot tell
-                // an unrated player from a server that did not send the field.
-                rating: hostSolo ? (hostSolo.get(r.host_user_id)?.rating ?? DEFAULT_RATING) : null,
-                // The deviation goes WITH it, and without it the rating is ambiguous: the
-                // client had no way to tell a 1500 nobody has played for from one somebody
-                // landed on, so both read the same. Same default as the rating, for the
-                // same reason — a player with no row is unrated, which is what the default means.
-                rd: hostSolo ? (hostSolo.get(r.host_user_id)?.rd ?? DEFAULT_RD) : null,
-                // Position on the 1v1 ladder; 0 = below the entry bar (MIN_DECIDED).
-                ladder_rank: hostRanks.get(r.host_user_id),
-                // The same three for the TEAM ladder, defaulted the same way: no row means
-                // unrated, which is what the defaults mean.
-                ladder_rank_team: hostTeamRanks.get(r.host_user_id),
-                rating_team: hostTeam ? (hostTeam.get(r.host_user_id)?.rating ?? DEFAULT_RATING) : null,
-                rd_team: hostTeam ? (hostTeam.get(r.host_user_id)?.rd ?? DEFAULT_RD) : null,
-                // Which badge the host shows where the room does not decide it.
-                badge_mode: normalizeBadgeMode(r.host_badge_mode),
-                // Rated matches on each ladder, and whether the host is still being placed:
-                // the launcher writes "in placement 3/10" where the rating would be (and his
-                // own launcher, its own number with a "?"). Omitted on failure.
-                games_played: hostSolo ? (hostSolo.get(r.host_user_id)?.games_played ?? 0) : undefined,
-                games_played_team: hostTeam ? (hostTeam.get(r.host_user_id)?.games_played ?? 0) : undefined,
-                in_placement: hostSolo
-                    ? isInPlacement(hostSolo.get(r.host_user_id)?.games_played ?? 0, 'default') : undefined,
-                in_placement_team: hostTeam
-                    ? isInPlacement(hostTeam.get(r.host_user_id)?.games_played ?? 0, 'team') : undefined,
+            host: shown({
+                id: r.host_user_id, login: r.host_login, name: r.host_name,
+                avatar: r.host_avatar, badge_mode: r.host_badge_mode,
             }),
+            // Everybody inside, in the order they came, watchers included and marked. Omitted when
+            // it could not be read. Additive.
+            members: members?.get(r.id)?.map((m) => ({
+                ...shown({ id: m.user_id, login: m.login, name: m.name, avatar: m.avatar, badge_mode: m.badge_mode }),
+                role: m.role,
+            })),
         })),
         // GET /lobbies/:id/live exists: "See match" may open the read-only window. A 404 there
         // cannot tell an old server from a closed room, so the server says it here.

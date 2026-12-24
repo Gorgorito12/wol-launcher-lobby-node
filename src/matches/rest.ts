@@ -29,6 +29,7 @@ import { maybePostMonthlyHighlights } from '../stats/highlightsAnnounce';
 import { parseRoomTeams, sidesFromParticipants, sidesFromRoomTeams, teamsMismatch } from './teamsMismatch';
 import { recordIpHash, requestIpHash } from '../lib/ipHash';
 import { normalizeBadgeMode } from '../users/badgeMode';
+import { profileCover } from '../users/profileCover';
 import { isRatingPrivate } from '../elo/ratingPrivacy';
 import { clearLiveMemo } from '../lobbies/live';
 import { replayView } from '../replays/rules';
@@ -2649,6 +2650,10 @@ export function registerMatchesRest(app: FastifyInstance, ctx: AppContext): void
         const modeRow = await ctx.db.prepare('SELECT badge_mode FROM users WHERE id = ?')
             .bind(userId).first<{ badge_mode: string | null }>();
 
+        // The painting behind his name (design 140). It says which medal he holds, so a private
+        // rating, which hides his medals, hides it too.
+        const cover = ownerPrivate && !self ? null : await profileCover(ctx.db, userId);
+
         let refunds: Awaited<ReturnType<typeof refundsFor>> | undefined;
         if (self) {
             try { refunds = await refundsFor(ctx, userId); } catch { refunds = undefined; }
@@ -2677,6 +2682,11 @@ export function registerMatchesRest(app: FastifyInstance, ctx: AppContext): void
             ladder_size_team: team.ladder_size,
             // Omitted for a user id the server does not know, rather than invented.
             badge_mode: modeRow ? normalizeBadgeMode(modeRow.badge_mode) : undefined,
+            // `profile_cover_shown` is the war whose painting is drawn, null while there is none.
+            // What he chose and what he may choose are for himself.
+            profile_cover_shown: cover?.shown,
+            profile_cover: self ? cover?.chosen : undefined,
+            profile_covers_won: self ? cover?.won : undefined,
             // There are no seasons any more: no history, no medals.
             past_seasons: [],
             season_titles: [],

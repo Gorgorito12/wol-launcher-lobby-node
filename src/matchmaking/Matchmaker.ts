@@ -32,6 +32,8 @@ export interface MmProfile {
     ladderRank?: number;
     badgeMode?: string;
     gamesPlayed: number;
+    /** Their rating deviation; absent when it could not be read. */
+    rd?: number;
 }
 
 export interface MmPlayerState {
@@ -158,6 +160,8 @@ export class Matchmaker {
                 ...(t.profile.ladderRank !== undefined ? { ladder_rank: t.profile.ladderRank } : {}),
                 ...(t.profile.badgeMode ? { badge_mode: t.profile.badgeMode } : {}),
                 ...(ratingShown(t) ? { rating: Math.round(t.rating) } : {}),
+                // With the rating, so a launcher works out the odds as a room's host lets it.
+                ...(ratingShown(t) && t.profile.rd !== undefined ? { rd: t.profile.rd } : {}),
                 games_played: t.profile.gamesPlayed,
                 in_placement: t.placing,
                 mod_id: t.modId,

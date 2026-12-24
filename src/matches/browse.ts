@@ -30,7 +30,7 @@ export const BROWSE_DAYS = [1, 7, 30] as const;
  * page so a launcher can tell this server from an older one: an older one would IGNORE the
  * parameters and hand back the whole list while the launcher claimed to be filtering it.
  */
-export const BROWSE_FILTERS = ['sort', 'days', 'kind', 'decided'] as const;
+export const BROWSE_FILTERS = ['sort', 'days', 'kind', 'decided', 'civ'] as const;
 
 export type BrowseSort = 'newest' | 'oldest';
 export type BrowseKind = 'competitive' | 'casual';
@@ -59,6 +59,8 @@ export interface BrowseFilters {
     kind: BrowseKind | null;
     /** Only matches somebody won: a participant scored 1.0. A 0.5 is "could not be read". */
     decided: boolean;
+    /** Only matches where somebody played this civilization, by the name the recording gave it. */
+    civ: string | null;
 }
 
 // `datetime('now')` text, which is what every row carries; the ISO spelling is tolerated so a
@@ -125,8 +127,9 @@ export function parseBrowseQuery(query: unknown): BrowseFilters {
     const days = (BROWSE_DAYS as readonly number[]).includes(d) ? d as BrowseFilters['days'] : null;
     const kind: BrowseKind | null = q.kind === 'competitive' || q.kind === 'casual' ? q.kind : null;
     const decided = q.decided === '1' || q.decided === 'true';
+    const civ = typeof q.civ === 'string' && q.civ.trim() ? q.civ.trim().slice(0, 64) : null;
 
-    return { limit, cursor, q: search, replayOnly, mod, sort, days, kind, decided };
+    return { limit, cursor, q: search, replayOnly, mod, sort, days, kind, decided, civ };
 }
 
 /**
@@ -157,6 +160,11 @@ export function browseWhere(f: BrowseFilters, withCursor: boolean): { sql: strin
     if (f.decided) {
         clauses.push(`EXISTS (SELECT 1 FROM match_participants p
                                WHERE p.match_id = m.id AND p.result = 1.0)`);
+    }
+    if (f.civ) {
+        clauses.push(`EXISTS (SELECT 1 FROM match_participants c
+                               WHERE c.match_id = m.id AND c.civ = ?)`);
+        params.push(f.civ);
     }
     if (f.q) {
         const like = likePattern(f.q);

@@ -1,6 +1,7 @@
 /**
- * A player's own settings that OTHER players see. Today one: which rank badge shows beside
- * their name where no match decides it (design handoff 51c).
+ * A player's own settings that OTHER players see: which rank badge shows beside their name where
+ * no match decides it (design handoff 51c), whether their rating is shown, and the painting behind
+ * their profile (design 140).
  *
  * <p>POST, not PATCH: the CORS setup allows GET/POST/PUT/DELETE only, and nothing here needs
  * PATCH's semantics.</p>
@@ -11,6 +12,7 @@ import { requireAuth } from '../middleware/auth';
 import { userRateLimit, Limits } from '../middleware/rateLimit';
 import type { AppContext } from '../context';
 import { hasTeamPlace, parseBadgeMode } from './badgeMode';
+import { COVER_AUTO, parseProfileCover, profileCover, wonWars } from './profileCover';
 import { parseSearchQuery, USER_SEARCH_SQL, userSearchParams } from './search';
 import { setRatingPrivate } from '../elo/ratingPrivacy';
 import { invalidateMatchStatsCaches } from '../stats/rest';
@@ -50,6 +52,22 @@ export function registerUsersRest(app: FastifyInstance, ctx: AppContext): void {
         ctx.globalChat.refreshPlayers();
 
         return { badge_mode: mode };
+    });
+
+    // POST /me/profile-cover { profile_cover } - 'auto' or a war the player has won (0039).
+    app.post('/me/profile-cover', {
+        preHandler: [requireAuth(), userRateLimit(ctx, Limits.ProfileCoverUser)],
+    }, async (req) => {
+        const body = (req.body ?? {}) as { profile_cover?: unknown };
+        const cover = parseProfileCover(body.profile_cover);
+        if (!cover) throw Errors.BadRequest("profile_cover must be 'auto' or the id of a war.");
+        if (cover !== COVER_AUTO && !(await wonWars(ctx.db, req.userId!)).includes(cover)) {
+            throw Errors.ProfileCoverLocked();
+        }
+        await ctx.db.prepare('UPDATE users SET profile_cover = ? WHERE id = ?')
+            .bind(cover, req.userId!).run();
+        const now = await profileCover(ctx.db, req.userId!);
+        return { profile_cover: cover, profile_cover_shown: now?.shown ?? null };
     });
 
     // POST /me/rating-visibility { show_rating } — the launcher's "Show my ELO" (migration 0034).

@@ -193,6 +193,11 @@ export const Errors = {
         'team_badge_locked',
         'Play a rated team match to unlock the Teams badge.',
     ),
+    ProfileCoverLocked: () => new HttpError(
+        409,
+        'profile_cover_locked',
+        'Win that war to unlock its cover.',
+    ),
     // The replay bucket is not configured (REPLAY_S3_* unset). A launcher treats this as
     // "this server keeps no recordings" and stops there — it is not a failure to retry.
     ReplaysDisabled: () => new HttpError(

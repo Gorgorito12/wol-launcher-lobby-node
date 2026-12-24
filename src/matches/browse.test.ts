@@ -2,13 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HttpError } from '../lib/errors';
 import {
-    BROWSE_DEFAULT_LIMIT, BROWSE_MAX_LIMIT, browseCountSql, browseSql, decodeCursor, encodeCursor,
+    BROWSE_DEFAULT_LIMIT, BROWSE_MAX_LIMIT, browseCountSql, BROWSE_FILTERS, browseSql, decodeCursor, encodeCursor,
     likePattern, parseBrowseQuery, type BrowseFilters,
 } from './browse';
 
 const NONE: BrowseFilters = {
     limit: 30, cursor: null, q: null, replayOnly: false, mod: null,
-    sort: 'newest', days: null, kind: null, decided: false,
+    sort: 'newest', days: null, kind: null, decided: false, civ: null,
 };
 
 test('a cursor survives the round trip', () => {
@@ -122,6 +122,19 @@ test('oldest first reverses the order and the cursor comparison', () => {
     const { sql } = browseSql(f);
     assert.match(sql, /ORDER BY m\.created_at ASC, m\.id ASC/);
     assert.match(sql, /\(m\.created_at > \? OR \(m\.created_at = \? AND m\.id > \?\)\)/);
+});
+
+test('a civilization keeps the matches where somebody played it, whoever it was', () => {
+    assert.equal(parseBrowseQuery({ civ: ' Argentines ' }).civ, 'Argentines');
+    assert.equal(parseBrowseQuery({ civ: '  ' }).civ, null);
+    assert.equal(parseBrowseQuery({ civ: 'x'.repeat(200) }).civ?.length, 64);
+    assert.equal(parseBrowseQuery({ civ: ['a', 'b'] }).civ, null);
+
+    const { sql, params } = browseSql({ ...NONE, mod: 'wol', civ: 'Argentines', q: 'kai' });
+    assert.match(sql, /EXISTS \(SELECT 1 FROM match_participants c\s+WHERE c\.match_id = m\.id AND c\.civ = \?\)/);
+    assert.deepEqual(params, ['wol', 'Argentines', '%kai%', '%kai%', 31]);
+    // A launcher only believes the answer from a server that says it filters by it.
+    assert.ok((BROWSE_FILTERS as readonly string[]).includes('civ'));
 });
 
 test('kind, period and decided add their clauses; an unknown room is in neither kind', () => {

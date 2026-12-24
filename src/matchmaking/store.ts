@@ -68,6 +68,7 @@ export function dbStore(ctx: AppContext): MmStore {
                 ladderRank: ranks.get(userId),
                 badgeMode: modes.get(userId),
                 gamesPlayed: (r.get(userId) as { games_played?: number } | undefined)?.games_played ?? 0,
+                rd: (r.get(userId) as { rd?: number } | undefined)?.rd,
             };
         },
 

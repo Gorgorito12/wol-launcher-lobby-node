@@ -1,0 +1,12 @@
+-- The painting behind a player's name on their profile (design 140 in the launcher repo).
+--
+--   'auto'  - the war of their latest war medal, or none. The default, so a player who never opens
+--             "Customise" still gets a cover the day they win their first war.
+--   a war's medal id, such as 'war_pacific' - that painting. POST /me/profile-cover takes only a
+--             war the player has won, and a medal revoked later makes the row read as 'auto'.
+--
+-- NOT NULL with a default: every existing row reads as 'auto', never NULL. Stored on the server
+-- because OTHER players see it.
+--
+-- Additive; an older launcher ignores the column and the fields that carry it.
+ALTER TABLE users ADD COLUMN profile_cover TEXT NOT NULL DEFAULT 'auto';

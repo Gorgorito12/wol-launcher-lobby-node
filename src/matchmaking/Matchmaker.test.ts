@@ -53,7 +53,7 @@ function harness(opts: {
     const store: MmStore = {
         playerState: async (u) => ({ inRoom: (opts.inRoom ?? []).includes(u), inGame: false }),
         rating: async (u) => ({ rating: opts.ratings?.[u] ?? 1500, placing: (opts.placing ?? []).includes(u) }),
-        profile: async (u) => ({ displayName: u.toUpperCase(), avatarUrl: null, gamesPlayed: 20 }),
+        profile: async (u) => ({ displayName: u.toUpperCase(), avatarUrl: null, gamesPlayed: 20, rd: 80 }),
         isRankedMod: (m) => !(opts.unranked ?? []).includes(m),
         penalty: async (u) => penalties.get(u) ?? { strikes: 0, lastStrikeAt: 0, lockedUntil: 0 },
         savePenalty: async (u, p) => { penalties.set(u, p); },
@@ -187,7 +187,16 @@ test('a placing player is listed without his rating', async () => {
     await h.join('a');
     const s = h.mm.searchers()[0] as Record<string, unknown>;
     assert.equal('rating' in s, false);
+    assert.equal('rd' in s, false, 'what goes with the rating stays hidden with it');
     assert.equal(s.in_placement, true);
+});
+
+test('a rated player is listed with the deviation his odds are worked out from', async () => {
+    const h = harness();
+    await h.join('a');
+    const s = h.mm.searchers()[0] as Record<string, unknown>;
+    assert.equal(typeof s.rating, 'number');
+    assert.equal(s.rd, 80);
 });
 
 test('ranked on a mod without a ladder is refused; either becomes casual', async () => {

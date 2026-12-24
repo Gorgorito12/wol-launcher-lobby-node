@@ -1537,3 +1537,22 @@ the same `dm_refused` as a block.
   the frame's camelCase `lobby`), and the room is never posted on Discord.
 - A chat line that mentions somebody who blocked its author reaches him without his own mention,
   now and in the history; everybody else, the author included, sees it unchanged.
+
+## Profile covers, rooms' people and matches by civilization (migration 0039, 2026-12-23)
+
+Everything is additive and nothing has to go first: an older launcher ignores the new fields, and
+the new launcher hides what an older server does not send. Deploy it together with 0038, or after
+it. The restart applies the migration (`[migrate] applied: 0039_profile_cover.sql` in the journal);
+it only adds a column, `users.profile_cover` (`auto` by default, or a war medal's id).
+
+- `POST /me/profile-cover { profile_cover }` takes `auto` or a war the player has WON, and answers
+  `{ profile_cover, profile_cover_shown }`. 400 for anything that is not a war, 409
+  `profile_cover_locked` for a war not won yet. A medal revoked later makes the choice read as
+  `auto`: nothing has to be cleaned.
+- `GET /matches/elo/:userId` adds `profile_cover_shown` (a war's id, or null with none won). For
+  oneself also `profile_cover` and `profile_covers_won`. **A private rating leaves it out for
+  everybody else**, because it names a medal.
+- `GET /lobbies` adds `members[]` to each room (name, photo, role and the badge everybody may see),
+  and the searchers of a quick match carry `rd`.
+- `GET /matches` takes `civ`, and names it in `filters`: the launcher shows "Matches to watch" only
+  when it is there.

@@ -14,7 +14,7 @@ import { browseSql, type BrowseFilters } from '../matches/browse';
 
 const NONE: BrowseFilters = {
     limit: 30, cursor: null, q: null, replayOnly: false, mod: null,
-    sort: 'newest', days: null, kind: null, decided: false,
+    sort: 'newest', days: null, kind: null, decided: false, civ: null,
 };
 
 test('THE ONE THAT MATTERS: a bracket game carries its tournament, round and round count', () => {
