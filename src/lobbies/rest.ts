@@ -566,12 +566,16 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
         // player seats and one observer seat, and they run out independently: checking only
         // the total would let a fifth player in and lock the caster out of the room that was
         // widened for them.
+        //
+        // The caller's own seat is not one that is taken: the host of a room opened by the queue
+        // or by a bracket has theirs from the start and comes in through here. With the rival in
+        // first, counting it told the host that their own room was full.
         const seated = await ctx.db.prepare(
             `SELECT
                  SUM(CASE WHEN role = 'spectator' THEN 1 ELSE 0 END) AS watching,
                  SUM(CASE WHEN role = 'spectator' THEN 0 ELSE 1 END) AS playing
-             FROM lobby_members WHERE lobby_id = ?`,
-        ).bind(lobbyId).first<{ watching: number | null; playing: number | null }>();
+             FROM lobby_members WHERE lobby_id = ? AND user_id <> ?`,
+        ).bind(lobbyId, userId).first<{ watching: number | null; playing: number | null }>();
         const watching = seated?.watching ?? 0;
         const playing = seated?.playing ?? 0;
 

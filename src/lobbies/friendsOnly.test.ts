@@ -130,3 +130,16 @@ test('the routes: created as asked and said so, told to friends only, entered by
     assert.equal((await post(`/lobbies/${open.json().id}/join`, 'dani', { mod_combined_hash: 'h1' })).statusCode, 200);
     await app.close();
 });
+
+/** The queue seats the host when it opens the room, and both then come in by the same route. */
+test('the host enters his own room even when his rival came in first, and it still holds two', async () => {
+    const app = appOf(freshDb(), []);
+    const post = (url: string, me: string, payload: object) => app.inject({ method: 'POST', url, headers: { 'x-me': me }, payload });
+    const created = await post('/lobbies', 'ana', { title: '1v1', mod_id: 'wol', mod_combined_hash: 'h1', max_players: 2 });
+    const id = created.json().id as string;
+    const join = async (me: string) => (await post(`/lobbies/${id}/join`, me, { mod_combined_hash: 'h1' })).statusCode;
+    assert.equal(await join('beto'), 200, 'the rival first');
+    assert.equal(await join('ana'), 200, 'the host after him');
+    assert.equal(await join('beto'), 200, 'coming back to his own seat');
+    assert.equal(await join('caro'), 409, 'a third one');
+});
