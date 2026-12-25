@@ -1898,7 +1898,11 @@ async function main(): Promise<void> {
                     hide: config.ladderHideInactive, days: config.ladderInactiveDays,
                     daysTeam: config.ladderInactiveDaysTeam,
                 });
-                return await achv.cmdAchievementsBackfill({ db, config } as unknown as AppContext, cli());
+                // Where each closed month's highlights are kept: without it nobody is Player of the Month.
+                const kv = new KvStore(db);
+                kv.init();
+                if (!APPLY) kv.put = async () => { /* a dry run writes nothing, not even that */ };
+                return await achv.cmdAchievementsBackfill({ db, kv, config } as unknown as AppContext, cli());
             }
             case 'achievements:revoke':
                 return await achv.cmdAchievementsRevoke(db, cli(), async (n) => (await findUser(db, n))?.id ?? null);

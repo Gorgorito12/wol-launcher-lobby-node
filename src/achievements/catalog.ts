@@ -322,7 +322,8 @@ export const TAD_SET: readonly AchievementGroup[] = [
 /**
  * Other spellings of a canonical civ key. The launcher sends the display name its own install
  * resolves, which is English only when the install keeps an English snapshot; a Spanish TAD sends
- * "Españoles". Keys are {@link civKeyRaw} of the variant.
+ * "Españoles" and a Wars of Liberty with its Spanish translation "Coreanos". Keys are
+ * {@link civKeyRaw} of the variant.
  */
 export const CIV_ALIASES: Readonly<Record<string, string>> = Object.freeze({
     // Spanish TAD.
@@ -330,6 +331,17 @@ export const CIV_ALIASES: Readonly<Record<string, string>> = Object.freeze({
     'holandeses': 'dutch', 'rusos': 'russians', 'alemanes': 'germans', 'otomanos': 'ottomans',
     'iroqueses': 'iroquois', 'aztecas': 'aztecs', 'japoneses': 'japanese', 'chinos': 'chinese',
     'indios': 'indians',
+    // Wars of Liberty in Spanish: the names of its published translation (ES-LA). The ones that are
+    // spelled the same without accents (Tupí, Maorí, Mapuche, Inca, Lakota...) need no line.
+    'etiopes': 'ethiopians', 'egipcios': 'egyptians', 'zulues': 'zulu', 'estadosunidos': 'unitedstates',
+    'australianos': 'australians', 'canadienses': 'canadians', 'coreanos': 'koreans',
+    'austrohungaros': 'austrohungarians', 'belgas': 'belgians', 'daneses': 'danes', 'italianos': 'italians',
+    'suecos': 'swedes', 'argentinos': 'argentines', 'bolivianos': 'bolivians', 'brasilenos': 'brazilians',
+    'centroamericanos': 'centralamericans', 'chilenos': 'chileans', 'colombianos': 'colombians',
+    'haitianos': 'haitians', 'mexicanos': 'mexicans', 'paraguayos': 'paraguayans', 'peruanos': 'peruvians',
+    'uruguayos': 'uruguayans', 'afganos': 'afghans', 'persas': 'persians', 'saudies': 'saudis',
+    'uzbecos': 'uzbeks', 'bulgaros': 'bulgarians', 'griegos': 'greeks', 'rumanos': 'romanians',
+    'serbios': 'serbians',
     // English variants of the same civilizations.
     'haudenosaunee': 'iroquois', 'lakota': 'sioux', 'aztec': 'aztecs', 'indian': 'indians',
     'russian': 'russians', 'german': 'germans', 'ottoman': 'ottomans',

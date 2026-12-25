@@ -93,6 +93,20 @@ test("Wars of Liberty's list matches the names its own players send", () => {
     assert.equal(new Set(CIV_LISTS.wol).size, 48);
 });
 
+test('a Wars of Liberty in Spanish names the same forty-eight', () => {
+    // As its published translation (ES-LA) writes them, in the order of the English list.
+    const spanish = [
+        'Etíopes', 'Egipcios', 'Zulúes', 'Estados Unidos', 'Australianos', 'Canadienses', 'Chinos',
+        'Indios', 'Japoneses', 'Coreanos', 'Austrohúngaros', 'Belgas', 'Británicos', 'Daneses', 'Holandeses',
+        'Franceses', 'Alemanes', 'Italianos', 'Otomanos', 'Portugueses', 'Rusos', 'Españoles', 'Suecos',
+        'Argentinos', 'Bolivianos', 'Brasileños', 'Centroamericanos', 'Chilenos', 'Colombianos',
+        'Haitianos', 'Mexicanos', 'Paraguayos', 'Peruanos', 'Uruguayos', 'Afganos', 'Persas',
+        'Saudíes', 'Uzbecos', 'Búlgaros', 'Griegos', 'Rumanos', 'Serbios', 'Haudenosaunee', 'Inca',
+        'Lakota', 'Mapuche', 'Tupí', 'Maorí',
+    ];
+    assert.deepEqual(spanish.map(civKey), [...CIV_LISTS.wol!]);
+});
+
 test('a missing civilization has no key and never counts', () => {
     assert.equal(civKey(null), '');
     assert.equal(civKey('   '), '');
