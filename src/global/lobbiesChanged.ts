@@ -5,9 +5,11 @@
  * asks `/lobbies` again, the others ignore it. Before it, a new room reached the Rooms page on the
  * next 5-second poll, and a closed one lingered just as long.
  *
- * Batched per second like `matches_changed`: a room filling up is several changes in a moment, and
- * every launcher answering each of them would be a burst of requests for one room. A burst cannot
- * postpone the frame: the first note schedules it, later ones join it.
+ * The first change goes out at once ({@link SOON_MS}, 2026-12-26) and the next frame a second later at
+ * the earliest: a room filling up is several changes in a moment, and every launcher answering each
+ * of them would be a burst of requests for one room. It used to wait the whole second every time, so
+ * a closed room stayed on everybody's screen for more than one. A burst cannot postpone the frame:
+ * the first note schedules it, later ones join it.
  *
  * The rooms code reaches the socket through {@link noteLobbiesChanged}, a module-level hook the
  * global chat room installs, so `lobbies/` imports nothing from `global/` beyond this file - the
@@ -20,26 +22,39 @@ export interface LobbiesChangedFrame {
 
 export type Schedule = (fn: () => void, ms: number) => unknown;
 
+/**
+ * How long a change on its own waits. Not zero: one action is several notes. A host who drops is
+ * noted when his socket closes, BEFORE his room is closed in the database, and a frame sent on that
+ * first note would have every launcher read the room that is about to go.
+ */
+export const SOON_MS = 100;
+/** The least time between two frames. */
+export const GAP_MS = 1000;
+
 export class LobbiesChangedBatcher {
     private pending = false;
+    private sentAt = Number.NEGATIVE_INFINITY;
 
     constructor(
         private readonly send: (frame: LobbiesChangedFrame) => void,
-        private readonly delayMs = 1000,
         private readonly schedule: Schedule = (fn, ms) => setTimeout(fn, ms),
+        private readonly now: () => number = Date.now,
     ) {}
 
     /** Note a change. The first note schedules the frame; the rest join it. */
     note(): void {
         if (this.pending) return;
         this.pending = true;
-        this.schedule(() => this.flush(), this.delayMs);
+        // Never more than a gap: a clock set back must not hold the frame for as long as it moved.
+        const rest = Math.min(GAP_MS, this.sentAt + GAP_MS - this.now());
+        this.schedule(() => this.flush(), Math.max(SOON_MS, rest));
     }
 
     /** Send it. Never throws: an announcement must not break a room. */
     flush(): void {
         if (!this.pending) return;
         this.pending = false;
+        this.sentAt = this.now();
         try { this.send({ type: 'lobbies_changed' }); } catch { /* best-effort */ }
     }
 }

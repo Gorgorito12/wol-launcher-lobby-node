@@ -11,8 +11,9 @@ export const STANDARD_RULES = 0;
 export const MAX_GAME_RULES = 7;
 
 /**
- * The rules a new room gets, given what the client asked for. A request, not a decision, and
- * echoed back like `competitive`:
+ * The rules a room gets, given what the client asked for, when it is created and when the host
+ * changes it (create.ts, resolveRoomShape). A request, not a decision, and echoed back like
+ * `competitive`:
  *
  * - a COMPETITIVE room plays Standard, always: one ladder, one way to play it;
  * - a room BOUND to a tournament match or a quick-match proposal plays Standard, because nobody

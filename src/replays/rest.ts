@@ -3,6 +3,7 @@ import { fetch } from 'undici';
 import { Errors, HttpError } from '../lib/errors';
 import { requireAuth } from '../middleware/auth';
 import { userRateLimit, Limits } from '../middleware/rateLimit';
+import { PLAYED_COMPETITIVE_SQL } from '../matches/playedAs';
 import { USER_DISPLAY_NAME_SQL } from '../tournaments/store';
 import type { AppContext } from '../context';
 import { presignObject, type ReplayStorage } from './presign';
@@ -40,7 +41,7 @@ const STORAGE_TIMEOUT_MS = 10_000;
 
 const MATCH_SQL = `
     SELECT m.id, m.host_user_id, m.mod_id, m.started_at, m.replay_sha256,
-           m.replay_key, m.replay_size_bytes, l.competitive
+           m.replay_key, m.replay_size_bytes, ${PLAYED_COMPETITIVE_SQL} AS competitive
     FROM matches m
     LEFT JOIN lobbies l ON l.id = m.lobby_id
     WHERE m.id = ?`;

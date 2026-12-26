@@ -436,7 +436,7 @@ export class GlobalChatRoom implements MmTransport {
     private readonly matchesChanged = new MatchesChangedBatcher((frame) => this.broadcast(frame, null));
 
     /**
-     * `lobbies_changed`, batched per second: the rooms code calls `noteLobbiesChanged()` on every
+     * `lobbies_changed`, at once and then once a second at most: the rooms code calls `noteLobbiesChanged()` on every
      * change a room list shows, and this room is the sink it lands in.
      */
     private readonly lobbiesChanged = new LobbiesChangedBatcher((frame) => {

@@ -21,9 +21,16 @@
  * in the room. Free choice there used to let the sides cross the entrants — the match then
  * rated on the team ladder while the bracket could not tell who had won.</p>
  *
+ * <p><b>The host's tools (design 162).</b> He may shuffle the players into two even teams, move
+ * several at once, and swap places with anybody; a guest asks another player to swap
+ * (./swapRequests.ts). The rules of each are below. They are not for tournament or quick-match
+ * rooms, whose teams are not his to arrange ({@link teamActionRefusal}).</p>
+ *
  * <p>Pure; LobbyRoom does the I/O and the broadcasts.</p>
  */
-import { winProbability } from '../elo/glicko2';
+import { randomInt } from 'node:crypto';
+import { DEFAULT_RATING, DEFAULT_RD, winProbability } from '../elo/glicko2';
+import { isRanked } from '../elo/placement';
 import { anyPlacing } from '../elo/placementPrivacy';
 import { isRatingPrivate } from '../elo/ratingPrivacy';
 
@@ -79,7 +86,9 @@ export function validateTeamChange(c: TeamChange): TeamChangeError | null {
     if (capacity === 0) return 'team_not_supported';
     if (c.inGame) return 'game_in_progress';
     if (c.actorId !== c.targetId && c.actorId !== c.hostId) return 'forbidden';
-    const target = c.members[c.targetId];
+    // hasOwn, not a plain read: the id comes from the frame, and "__proto__" or "constructor"
+    // would otherwise answer with something every object has, and the caller would write on it.
+    const target = Object.hasOwn(c.members, c.targetId) ? c.members[c.targetId] : undefined;
     if (!target) return 'not_in_room';
     if (target.role === 'spectator') return 'spectator_no_team';
     if (c.team === undefined) return 'bad_team';
@@ -93,6 +102,175 @@ export function validateTeamChange(c: TeamChange): TeamChangeError | null {
         .filter(([id, m]) => id !== c.targetId && m.role !== 'spectator' && m.team === c.team)
         .length;
     return taken >= capacity ? 'team_full' : null;
+}
+
+// ---------------------------------------------------------------- the host's tools (design 162)
+
+export interface TeamAction {
+    actorId: string;
+    hostId: string;
+    /** Shuffling, editing and previewing are the host's; a swap is anybody's. */
+    hostOnly: boolean;
+    inGame: boolean;
+    playingSeats: number;
+    /** A room bound to a bracket slot: its sides are the entrants. */
+    tournament: boolean;
+    /** A room the quick match opened: nobody in it chose its shape. */
+    quickMatch: boolean;
+}
+
+/** What refuses the four new team frames before looking at who goes where. Checked in this order. */
+export function teamActionRefusal(a: TeamAction): TeamChangeError | null {
+    if (a.hostOnly && a.actorId !== a.hostId) return 'forbidden';
+    if (a.inGame) return 'game_in_progress';
+    if (teamCapacity(a.playingSeats) === 0 || a.quickMatch) return 'team_not_supported';
+    if (a.tournament) return 'tournament_side_locked';
+    return null;
+}
+
+/** Every player's side, null for one who has none. Watchers are never in it. */
+export type TeamMap = Record<string, TeamNo | null>;
+
+function playersOf(members: Readonly<Record<string, TeamMember>>): [string, TeamMember][] {
+    return Object.entries(members).filter(([, m]) => m.role !== 'spectator');
+}
+
+function countOn(teams: Readonly<TeamMap>, team: TeamNo): number {
+    return Object.values(teams).filter((t) => t === team).length;
+}
+
+/**
+ * The teams a `set_teams` / `preview_teams` frame would leave, or why it cannot: all of it goes in
+ * or none of it does. Judged on the RESULT and not move by move, so two players can trade places
+ * between full teams. Somebody the frame does not name stays where he is.
+ */
+export function resolveTeamEdit(
+    asked: unknown,
+    members: Readonly<Record<string, TeamMember>>,
+    playingSeats: number,
+): { teams: TeamMap } | { error: TeamChangeError } {
+    if (!asked || typeof asked !== 'object' || Array.isArray(asked)) return { error: 'bad_team' };
+    const teams: TeamMap = {};
+    for (const [id, m] of playersOf(members)) teams[id] = m.team ?? null;
+    for (const [id, raw] of Object.entries(asked)) {
+        if (!Object.hasOwn(members, id)) return { error: 'not_in_room' };
+        if (members[id]!.role === 'spectator') return { error: 'spectator_no_team' };
+        const team = parseTeam(raw);
+        if (team === undefined) return { error: 'bad_team' };
+        teams[id] = team;
+    }
+    const capacity = teamCapacity(playingSeats);
+    if (countOn(teams, 1) > capacity || countOn(teams, 2) > capacity) return { error: 'team_full' };
+    return { teams };
+}
+
+/**
+ * Why these two may not swap, or null. Only somebody with a team has a place to give, and only a
+ * player of the OTHER team has a different one.
+ */
+export function swapRefusal(
+    actorId: string, targetId: string, members: Readonly<Record<string, TeamMember>>,
+): TeamChangeError | null {
+    const actor = Object.hasOwn(members, actorId) ? members[actorId] : undefined;
+    if (!actor?.team) return 'forbidden';
+    const target = Object.hasOwn(members, targetId) ? members[targetId] : undefined;
+    if (!target) return 'not_in_room';
+    if (target.role === 'spectator') return 'spectator_no_team';
+    if (!target.team || target.team === actor.team) return 'bad_team';
+    return null;
+}
+
+/**
+ * Whether the teams survive a change of size: the room still has teams and both of them fit.
+ * Growing from 2v2 to 3v3 keeps them; three on one side of a room that shrinks to 2v2 does not,
+ * and then everybody picks again, because the server cannot say which of the three goes.
+ */
+export function teamsFit(playingSeats: number, players: readonly { team?: TeamNo | null }[]): boolean {
+    const capacity = teamCapacity(playingSeats);
+    if (capacity === 0) return false;
+    return players.filter((p) => p.team === 1).length <= capacity
+        && players.filter((p) => p.team === 2).length <= capacity;
+}
+
+/** How far from the most even split another one may be, in points of the favourite's percentage. */
+export const SHUFFLE_SLACK = 5;
+
+/** What the shuffle reads about a player: the room's own record, hidden ratings included. */
+export interface ShufflePlayer {
+    id: string;
+    team?: TeamNo | null;
+    rating?: number;
+    rd?: number;
+    ratingTeam?: number;
+    rdTeam?: number;
+    gamesPlayedTeam?: number;
+    inPlacementTeam?: boolean;
+}
+
+/**
+ * How strong a player counts when the teams are shuffled: his TEAM rating once that ladder has
+ * placed him, his 1v1 rating until then, and the starting one when neither is known. Nobody with
+ * no team match counts as placed: his 1500 is where everybody starts, not something he played to,
+ * and most players of a first 2v2 are in exactly that case.
+ */
+export function shuffleStrength(p: ShufflePlayer): { rating: number; rd: number } {
+    const placed = typeof p.gamesPlayedTeam === 'number'
+        ? isRanked(p.gamesPlayedTeam, 'team')
+        : p.inPlacementTeam !== true;
+    if (placed && p.ratingTeam !== undefined && p.rdTeam !== undefined) {
+        return { rating: p.ratingTeam, rd: p.rdTeam };
+    }
+    if (p.rating !== undefined && p.rd !== undefined) return { rating: p.rating, rd: p.rd };
+    return { rating: DEFAULT_RATING, rd: DEFAULT_RD };
+}
+
+/** Every way to choose `n` of `items`, in their order. */
+function choose<T>(items: readonly T[], n: number): T[][] {
+    if (n === 0) return [[]];
+    return items.flatMap((x, i) => choose(items.slice(i + 1), n - 1).map((rest) => [x, ...rest]));
+}
+
+/**
+ * Shuffle a full room into two even teams, or null when it is not full or has no teams. The server
+ * does it because it is the only one that knows the ratings nobody is shown.
+ *
+ * <p>Of every split (3 in a 2v2, 10 in a 3v3) the ones within {@link SHUFFLE_SLACK} points of the
+ * most even are good, and one of them is drawn at random, never the one already on. When the only
+ * good one is already on, nothing moves and `same` says so. It never gives a worse one instead: a
+ * host who could shuffle until a lopsided one came out would do exactly that.</p>
+ *
+ * <p>The host keeps the side he has (1 when he has none), so his own card does not jump at each
+ * press. When he is only watching, the first player stands in for him.</p>
+ */
+export function shuffleTeams(
+    playingSeats: number,
+    players: readonly ShufflePlayer[],
+    hostId: string,
+    pick: (n: number) => number = (n) => randomInt(n),
+): { teams: Record<string, TeamNo>; same: boolean } | null {
+    const capacity = teamCapacity(playingSeats);
+    if (capacity === 0 || players.length !== playingSeats) return null;
+
+    const anchor = players.find((p) => p.id === hostId) ?? players[0]!;
+    const own: TeamNo = anchor.team === 2 ? 2 : 1;
+    const other: TeamNo = own === 1 ? 2 : 1;
+    const rest = players.filter((p) => p !== anchor);
+
+    const splits = choose(rest, capacity - 1).map((mates) => {
+        const withAnchor = [anchor, ...mates];
+        const against = rest.filter((p) => !mates.includes(p));
+        const odds = winProbability(withAnchor.map(shuffleStrength), against.map(shuffleStrength))!;
+        const teams: Record<string, TeamNo> = {};
+        for (const p of players) teams[p.id] = withAnchor.includes(p) ? own : other;
+        return { teams, favourite: Math.max(odds.a, odds.b) };
+    });
+
+    const best = Math.min(...splits.map((s) => s.favourite));
+    const isOn = (teams: Record<string, TeamNo>) => players.every((p) => p.team === teams[p.id]);
+    const good = splits.filter((s) => s.favourite <= best + SHUFFLE_SLACK && !isOn(s.teams));
+    // Empty only when the one good split is the one already on.
+    if (good.length === 0) return { teams: splits.find((s) => isOn(s.teams))!.teams, same: true };
+    return { teams: good[pick(good.length)]!.teams, same: false };
 }
 
 export type StartRefusal =

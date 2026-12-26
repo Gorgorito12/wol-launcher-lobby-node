@@ -3,6 +3,7 @@ import { HttpError } from '../lib/errors';
 import { ipRateLimit, Limits } from '../middleware/rateLimit';
 import { replayView } from '../replays/rules';
 import { attachParticipants } from './rest';
+import { PLAYED_COMPETITIVE_SQL } from './playedAs';
 import { TOURNAMENT_REF_COLUMNS, TOURNAMENT_REF_JOIN, withTournamentRef } from '../tournaments/matchRef';
 import type { AppContext } from '../context';
 
@@ -52,7 +53,7 @@ export interface BrowseFilters {
     /** A window ending now, in days; null for any date. Relative, so it needs no time zone. */
     days: (typeof BROWSE_DAYS)[number] | null;
     /**
-     * The room's kind, from `lobbies.competitive`. A match whose lobby row is gone has no kind
+     * What it was played as (playedAs.ts). A match whose lobby row is gone has no kind
      * and is in NEITHER filter: calling an unknown room casual is the mistake the launcher's
      * mode label refuses to make, and the filter must not make it either.
      */
@@ -151,7 +152,7 @@ export function browseWhere(f: BrowseFilters, withCursor: boolean): { sql: strin
     }
     if (f.kind) {
         // Explicit on both sides: a match whose lobby is gone reads NULL and belongs to neither.
-        clauses.push(f.kind === 'competitive' ? 'l.competitive = 1' : 'l.competitive = 0');
+        clauses.push(`${PLAYED_COMPETITIVE_SQL} = ${f.kind === 'competitive' ? 1 : 0}`);
     }
     if (f.days) {
         clauses.push(`m.created_at >= datetime('now', ?)`);
@@ -194,7 +195,7 @@ export function browseSql(f: BrowseFilters): { sql: string; params: unknown[] } 
         sql: `SELECT m.id, m.mod_id, m.map_name, m.duration_seconds,
                      m.created_at AS reported_at,
                      m.rated, m.unrated_reason,
-                     l.competitive,
+                     ${PLAYED_COMPETITIVE_SQL} AS competitive,
                      m.replay_key, m.replay_uploaded_at, m.replay_size_bytes,
                      ${TOURNAMENT_REF_COLUMNS}
                 FROM matches m

@@ -141,9 +141,8 @@ export const LOBBY_LIST_SQL =
      LIMIT 100`;
 
 /**
- * How long one answer to GET /lobbies is served to everybody. Short on purpose: there is no
- * push for list changes, so a room somebody just opened appears in other launchers at most
- * this much later than it used to (the response already said max-age=5). What it buys is that
+ * How long one answer to GET /lobbies is served to everybody. A room that changes drops it at
+ * once (onLobbiesChanged below), so nobody waits this long to see one. What it buys is that
  * a server full of launchers polling every 5 s costs one set of queries per window instead of
  * one per launcher, and that a cached answer costs nobody any quota.
  */

@@ -21,7 +21,9 @@ import { forgetRoomInvites } from './friendsOnly';
  * Design / cost:
  *  - Best-effort and non-blocking: it must NEVER throw into or slow down room
  *    creation or the WS broadcast path. Every network call swallows its errors.
- *  - Private rooms are NOT announced at all.
+ *  - Private rooms are NOT announced at all. A room that BECOMES private or friends-only while it
+ *    is open stops inviting: its message is edited to "Closed" and forgotten (`withdrawRoom`), and
+ *    opening it again posts nothing new.
  *  - Each webhook announces only the mods in its own slot of
  *    `DISCORD_WEBHOOK_MOD_IDS` (aligned by index with the webhook list, like the
  *    role pings). A webhook with no slot — one appended later — announces every mod.
@@ -162,17 +164,17 @@ interface RoomAnnounceState {
     players: number;
     status: RoomStatus;
     /**
-     * Whether this room puts rating on the line. Fixed at creation and never changes,
-     * so it is deliberately NOT part of renderKey — but it IS read back in rehydrate,
-     * because a state rebuilt after a restart without it would silently drop the badge
-     * from the embed on the very next edit.
+     * Whether this room puts rating on the line. The host may change it while the room is open
+     * (`room_settings`), so it is part of renderKey. It is also read back in rehydrate, because a
+     * state rebuilt after a restart without it would silently drop the badge from the embed on
+     * the very next edit.
      */
     competitive: boolean;
-    /** The room's Game Rules, fixed at creation; read back in rehydrate for the same reason. */
+    /** The room's Game Rules; in renderKey and read back in rehydrate for the same reasons. */
     gameRules: number;
     createdAt: string;
     targets: Target[];
-    /** players+status of the last render, to skip no-op edits. */
+    /** renderKey of the last render, to skip no-op edits. */
     lastKey: string;
     /** pending debounced-edit timer, or null. */
     timer: ReturnType<typeof setTimeout> | null;
@@ -318,6 +320,14 @@ export async function announceLobbyCreated(room: NewRoom): Promise<void> {
         }),
     );
 
+    // It closed, or stopped inviting, while Discord was still answering. Whoever ended it found no
+    // message to edit, so the edit is made here; and nothing is persisted, or the next change would
+    // read it back and show an invitation to a room that no longer takes one.
+    if (rooms.get(room.id) !== state) {
+        await flushEditState(state);
+        return;
+    }
+
     // Persist the message ids so a restart doesn't orphan this announcement.
     await persistTargets(state);
 }
@@ -363,9 +373,9 @@ async function rehydrate(lobbyId: string): Promise<RoomAnnounceState | null> {
             // for the life of the room.
             //
             // This used to join host_user_id, and that was the one path through which a host
-            // migration reached Discord. In normal operation it cannot: notifyRoomChanged only
-            // accepts players/status/title, renderKey ignores the host, and reflectToDiscord has
-            // no case for host_changed — so the state captured at announce time keeps the
+            // migration reached Discord. In normal operation it cannot: notifyRoomChanged does
+            // not accept a host, renderKey ignores it, and reflectToDiscord has no
+            // case for host_changed — so the state captured at announce time keeps the
             // creator. But this function rebuilds that state from scratch after a restart, and
             // every deploy is a restart, so a room that had changed hands silently switched
             // author on a message people were reading.
@@ -426,7 +436,9 @@ async function rehydrate(lobbyId: string): Promise<RoomAnnounceState | null> {
             lastKey: '',
             timer: null,
         };
-        state.lastKey = renderKey(state);
+        // lastKey stays empty: the row says what the room is, not what the previous process last
+        // drew. The change that brought us here is usually in it already (the row is written before
+        // anybody is told), and comparing with it would skip the very edit it asks for.
         return state;
     } catch (err) {
         log?.warn({ err, lobbyId }, 'Discord announce rehydrate failed');
@@ -468,7 +480,10 @@ async function ensureState(lobbyId: string): Promise<RoomAnnounceState | null> {
  */
 export function notifyRoomChanged(
     lobbyId: string,
-    change: { players?: number; status?: RoomStatus; title?: string },
+    change: {
+        players?: number; status?: RoomStatus; title?: string;
+        maxPlayers?: number; competitive?: boolean; gameRules?: number;
+    },
 ): void {
     // Every room, announced or not: the launchers' room list wants to know (lobbies_changed).
     noteLobbiesChanged();
@@ -478,6 +493,9 @@ export function notifyRoomChanged(
         if (typeof change.players === 'number') state.players = change.players;
         if (change.status) state.status = change.status;
         if (change.title) state.title = change.title;
+        if (typeof change.maxPlayers === 'number') state.maxPlayers = change.maxPlayers;
+        if (typeof change.competitive === 'boolean') state.competitive = change.competitive;
+        if (typeof change.gameRules === 'number') state.gameRules = change.gameRules;
 
         const key = renderKey(state);
         if (key === state.lastKey) return; // nothing visible changed
@@ -520,16 +538,54 @@ export function finalizeRoom(lobbyId: string, status: RoomStatus = 'closed'): vo
     })();
 }
 
+/**
+ * The room is still open but no longer for everybody (a password, or the host's friends only): its
+ * message stops inviting. Edited to "Closed" once and forgotten, in memory and in
+ * `discord_targets`, so neither the next change nor a restart brings it back.
+ *
+ * NOT finalizeRoom: the room goes on, and that one also ends the host's invitations to it, which
+ * are how somebody who is not his friend gets into the room he just made friends-only.
+ */
+export function withdrawRoom(lobbyId: string): void {
+    void (async () => {
+        // Read before the column is cleared: a room announced by a previous process has its
+        // message ids nowhere else.
+        const state = await ensureState(lobbyId);
+        rooms.delete(lobbyId);
+        await forgetTargets(lobbyId);
+        if (!state) return;
+        if (state.timer) {
+            clearTimeout(state.timer);
+            state.timer = null;
+        }
+        state.status = 'closed';
+        await flushEditState(state);
+    })();
+}
+
+/** Drop a room's stored message ids. Best-effort, like writing them. */
+async function forgetTargets(lobbyId: string): Promise<void> {
+    if (!database) return;
+    try {
+        await database.prepare(`UPDATE lobbies SET discord_targets = NULL WHERE id = ?`).bind(lobbyId).run();
+    } catch (err) {
+        log?.warn({ err, lobbyId }, 'Discord targets clear failed');
+    }
+}
+
 // ---------- internals -------------------------------------------------------
 /**
  * Everything the embed renders that can CHANGE while a room is open. An edit is
  * skipped when this key is unchanged, so anything omitted here is invisible to
  * Discord: the title is in the key because the host can rename a live room
  * (`rename_room`) — drop it and the rename updates the launcher but silently
- * never reaches the webhook.
+ * never reaches the webhook. The seats, the mode and the rules are here because
+ * he can change those too (`room_settings`).
  */
 function renderKey(state: RoomAnnounceState): string {
-    return `${state.players}|${state.status}|${state.title}`;
+    return [
+        state.players, state.maxPlayers, state.status, state.competitive ? 1 : 0, state.gameRules, state.title,
+    ].join('|');
 }
 
 function jsonHeaders(): Record<string, string> {

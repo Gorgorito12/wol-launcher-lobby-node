@@ -35,6 +35,7 @@ import { isRatingPrivate } from '../elo/ratingPrivacy';
 import { clearLiveMemo } from '../lobbies/live';
 import { replayView } from '../replays/rules';
 import { TOURNAMENT_REF_COLUMNS, TOURNAMENT_REF_JOIN, withTournamentRef } from '../tournaments/matchRef';
+import { PLAYED_COMPETITIVE_SQL } from './playedAs';
 import { teamEvidenceForMatch, type GameFingerprint } from './teamEvidence';
 import type { AppContext } from '../context';
 import { noteMatchChanged } from '../achievements/hooks';
@@ -592,12 +593,14 @@ async function maybeDecideByAbandonLater(
         }>();
         if (!match || match.unrated_reason !== 'no_decided_result') return;
 
-        // Competitive rooms only — the same fence POST /matches puts around the first look,
-        // and asked of the room rather than the match because the match never carried the flag.
+        // Competitive matches only — the same fence POST /matches puts around the first look — and
+        // the reason above already says it was one: a casual match is `not_competitive` before
+        // anybody asks who won. Never asked of the room: by now the host may have made it casual,
+        // and that must not be how a player who walked out keeps his points.
         const room = await ctx.db.prepare(
-            `SELECT competitive, started_at FROM lobbies WHERE id = ?`,
-        ).bind(lobbyId).first<{ competitive: number; started_at: string | null }>();
-        if (!room || room.competitive !== 1) return;
+            `SELECT started_at FROM lobbies WHERE id = ?`,
+        ).bind(lobbyId).first<{ started_at: string | null }>();
+        if (!room) return;
 
         const participants = await ctx.db.prepare(
             `SELECT user_id FROM match_participants WHERE match_id = ?`,
@@ -2515,10 +2518,10 @@ export function registerMatchesRest(app: FastifyInstance, ctx: AppContext): void
             //
             // NULL on both means a row written before that migration: "we don't know",
             // which is not the same as "it counted", and the client treats it that way.
-            // `l.competitive` is what the ROOM was, which is a different question from
-            // `m.rated` beside it: a competitive match can end unrated because nobody could
-            // read a recording. It is not a column on `matches` and must not become one - the
-            // flag lives on the lobby precisely so a client can never claim it (migration
+            // `competitive` is what the match was PLAYED AS (playedAs.ts), which is a different
+            // question from `m.rated` beside it: a competitive match can end unrated because
+            // nobody could read a recording. It is not a column on `matches` and must not become
+            // one - the flag lives on the lobby precisely so a client can never claim it (migration
             // 0007) - so it is joined. LEFT, because `matches.lobby_id` is nullable and the
             // lobby may be gone; that yields NULL, which the client renders as nothing at all.
             `SELECT m.id, m.mod_id, m.map_name, m.map_pool, m.duration_seconds, m.started_at, m.ended_at,
@@ -2529,7 +2532,7 @@ export function registerMatchesRest(app: FastifyInstance, ctx: AppContext): void
                     m.elo_factor, m.farm_streak, m.room_teams AS room_teams_json,
                     m.tournament_match_id,
                     ${TOURNAMENT_REF_COLUMNS},
-                    l.competitive,
+                    ${PLAYED_COMPETITIVE_SQL} AS competitive,
                     mp.team, mp.civ, mp.score, mp.result,
                     mp.rating_before, mp.rating_after,
                     (SELECT COUNT(*) FROM match_participants WHERE match_id = m.id) AS player_count

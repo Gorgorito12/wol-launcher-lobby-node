@@ -5,8 +5,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    parseTeam, roomOdds, startRefusal, teamCapacity, teamsAtStart, teamsEnforcedFor, validateTeamChange,
+    parseTeam, resolveTeamEdit, roomOdds, shuffleStrength, shuffleTeams, SHUFFLE_SLACK, startRefusal, swapRefusal,
+    teamActionRefusal, teamCapacity, teamsAtStart, teamsEnforcedFor, teamsFit, validateTeamChange,
+    type ShufflePlayer, type TeamNo,
 } from './roomTeams';
+import { DEFAULT_RATING, DEFAULT_RD, winProbability } from '../elo/glicko2';
 
 const members = {
     host: { team: 1 as const, role: 'player' },
@@ -195,6 +198,15 @@ test('a room without a lock behaves exactly as before', () => {
     }
 });
 
+test('an id every object answers to is nobody in the room', () => {
+    // members['__proto__'] is truthy on a plain object, and the caller writes `team` on what it gets:
+    // on every object in the process.
+    const base = { hostId: 'host', playingSeats: 4, members, inGame: false, actorId: 'host', team: 1 as const };
+    for (const targetId of ['__proto__', 'constructor', 'toString']) {
+        assert.equal(validateTeamChange({ ...base, targetId }), 'not_in_room', targetId);
+    }
+});
+
 test('a tournament room freezes its teams even with an older launcher present', () => {
     // An older launcher cannot pick a side, so an ordinary room with one in it skips the teams.
     assert.equal(teamsEnforcedFor(false, false), false);
@@ -204,4 +216,162 @@ test('a tournament room freezes its teams even with an older launcher present', 
     assert.equal(teamsEnforcedFor(true, false), true);
     const players = Object.entries(bracketSides).map(([id, team]) => ({ id, team }));
     assert.deepEqual(teamsAtStart(4, teamsEnforcedFor(true, false), players), bracketSides);
+});
+
+// ---------------------------------------------------------------- shuffling (design 162)
+
+/** Somebody the team ladder has placed. */
+const placed = (id: string, rating: number, team: TeamNo | null = null): ShufflePlayer =>
+    ({ id, team, ratingTeam: rating, rdTeam: 72, gamesPlayedTeam: 20, inPlacementTeam: false });
+
+/** The favourite's percentage of a split, worked out apart from the code under test. */
+function favouriteOf(players: readonly ShufflePlayer[], teams: Readonly<Record<string, TeamNo>>): number {
+    const side = (t: TeamNo) => players.filter((p) => teams[p.id] === t).map(shuffleStrength);
+    const p = winProbability(side(1), side(2))!;
+    return Math.max(p.a, p.b);
+}
+
+/** Every way to seat them, both numberings included. */
+function everySplit(players: readonly ShufflePlayer[]): Record<string, TeamNo>[] {
+    const out: Record<string, TeamNo>[] = [];
+    for (let bits = 0; bits < 2 ** players.length; bits++) {
+        const teams = Object.fromEntries(players.map((p, i) => [p.id, ((bits >> i) & 1) + 1])) as Record<string, TeamNo>;
+        if (Object.values(teams).filter((t) => t === 1).length === players.length / 2) out.push(teams);
+    }
+    return out;
+}
+
+const four = [placed('a', 1480), placed('b', 1700), placed('c', 1560), placed('d', 1300)];
+const sit = (players: readonly ShufflePlayer[], teams: Readonly<Record<string, TeamNo>>) =>
+    players.map((p) => ({ ...p, team: teams[p.id] }));
+
+test('THE ONE THAT MATTERS: the shuffle gives the even split, by the numbers of the design', () => {
+    // 1480 + 1560 against 1700 + 1300 is 53 to 47; the other two are 71 and 79 for the favourite.
+    assert.deepEqual(everySplit(four).filter((t) => t.a === 1).map((t) => favouriteOf(four, t)).sort(), [53, 71, 79]);
+    for (let i = 0; i < 20; i++) {
+        assert.deepEqual(shuffleTeams(4, four, 'a'), { teams: { a: 1, b: 2, c: 1, d: 2 }, same: false });
+    }
+});
+
+test('with one even split already on, nothing moves and it says so, however often it is asked', () => {
+    const on = sit(four, { a: 1, b: 2, c: 1, d: 2 });
+    for (let i = 0; i < 20; i++) {
+        assert.deepEqual(shuffleTeams(4, on, 'a'), { teams: { a: 1, b: 2, c: 1, d: 2 }, same: true });
+    }
+    // With the lopsided one on, it is replaced.
+    assert.equal(shuffleTeams(4, sit(four, { a: 1, b: 1, c: 2, d: 2 }), 'a')!.same, false);
+});
+
+test('never a split more than five points from the most even, whoever is in the room and whatever is drawn', () => {
+    let seed = 7;
+    const next = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    for (let round = 0; round < 300; round++) {
+        const size = round % 2 === 0 ? 4 : 6;
+        const players = Array.from({ length: size }, (_, i) => placed(`p${i}`, 1000 + Math.floor(next() * 1000)));
+        const seated = round % 3 === 0 ? players : sit(players, everySplit(players)[Math.floor(next() * 6)]!);
+        const best = Math.min(...everySplit(players).map((t) => favouriteOf(players, t)));
+        for (const draw of [0, 0.5, 0.999]) {
+            const r = shuffleTeams(size, seated, 'p0', (n) => Math.floor(draw * n))!;
+            assert.ok(favouriteOf(players, r.teams) <= best + SHUFFLE_SLACK, `round ${round}`);
+            const moved = seated.some((p) => p.team !== r.teams[p.id]);
+            assert.equal(moved, !r.same, 'the one already on comes back only as `same`');
+            assert.equal(Object.values(r.teams).filter((t) => t === 1).length, size / 2);
+        }
+    }
+});
+
+test('a 3v3 of equals varies, and never repeats the one before', () => {
+    let players = Array.from({ length: 6 }, (_, i) => placed(`p${i}`, 1500));
+    const seen = new Set<string>();
+    for (let i = 0; i < 60; i++) {
+        const r = shuffleTeams(6, players, 'p0')!;
+        assert.equal(r.same, false);
+        seen.add(JSON.stringify(r.teams));
+        players = sit(players, r.teams);
+    }
+    assert.ok(seen.size > 5, `only ${seen.size} different line-ups in 60 shuffles`);
+});
+
+test('whoever the team ladder has not placed counts with his 1v1', () => {
+    const solo = { rating: 1700, rd: 72 };
+    // Three team matches: his team rating is on the move and hidden, so it is not what he is.
+    assert.deepEqual(shuffleStrength({ id: 'b', ...solo, ratingTeam: 1200, rdTeam: 300, gamesPlayedTeam: 3, inPlacementTeam: true }), solo);
+    // None at all: 1500 is where everybody starts, not something he played to.
+    assert.deepEqual(shuffleStrength({ id: 'b', ...solo, ratingTeam: 1500, rdTeam: 500, gamesPlayedTeam: 0, inPlacementTeam: false }), solo);
+    assert.deepEqual(shuffleStrength({ id: 'b', ...solo, ratingTeam: 1200, rdTeam: 80, gamesPlayedTeam: 5, inPlacementTeam: false }),
+        { rating: 1200, rd: 80 }, 'placed: his team rating');
+    assert.deepEqual(shuffleStrength({ id: 'b' }), { rating: DEFAULT_RATING, rd: DEFAULT_RD }, 'nothing known');
+    // And it is what decides: with 1200 for b the even split would be another one.
+    const b = { ...placed('b', 1200), ...solo, gamesPlayedTeam: 3, inPlacementTeam: true };
+    assert.deepEqual(shuffleTeams(4, [four[0]!, b, four[2]!, four[3]!], 'a')!.teams, { a: 1, b: 2, c: 1, d: 2 });
+});
+
+test('the host stays on his side; without one he takes the first', () => {
+    const equals = ['a', 'b', 'c', 'd'].map((id) => placed(id, 1500));
+    for (let i = 0; i < 20; i++) {
+        assert.equal(shuffleTeams(4, sit(equals, { a: 2, b: 1, c: 1, d: 2 }), 'a')!.teams.a, 2);
+        assert.equal(shuffleTeams(4, equals, 'c')!.teams.c, 1);
+        // The host is only watching: the first player stands in, so the numbers do not flip either.
+        assert.equal(shuffleTeams(4, sit(equals, { a: 2, b: 1, c: 1, d: 2 }), 'caster')!.teams.a, 2);
+    }
+});
+
+test('no shuffle without a full room, or without teams', () => {
+    assert.equal(shuffleTeams(4, four.slice(0, 3), 'a'), null);
+    assert.equal(shuffleTeams(6, four, 'a'), null);
+    assert.equal(shuffleTeams(2, four.slice(0, 2), 'a'), null);
+});
+
+// ---------------------------------------------------------------- moving several, swapping
+
+const seated = {
+    host: { team: 1 as const, role: 'player' },
+    ana: { team: 1 as const, role: 'player' },
+    luis: { team: 2 as const, role: 'player' },
+    sara: { team: 2 as const, role: 'player' },
+    spec: { team: null, role: 'spectator' },
+};
+
+test('several at once: all of it or none, judged by where everybody ends up', () => {
+    // Two full teams trade a player: no single move of this could go through by itself.
+    assert.deepEqual(resolveTeamEdit({ ana: 2, luis: 1 }, seated, 4), { teams: { host: 1, ana: 2, luis: 1, sara: 2 } });
+    assert.deepEqual(resolveTeamEdit({ ana: 2 }, seated, 4), { error: 'team_full' });
+    assert.deepEqual(resolveTeamEdit({ ana: null }, seated, 4), { teams: { host: 1, ana: null, luis: 2, sara: 2 } });
+    assert.deepEqual(resolveTeamEdit({ ana: 2, luis: 1, gone: 1 }, seated, 4), { error: 'not_in_room' });
+    assert.deepEqual(resolveTeamEdit({ spec: 1 }, seated, 4), { error: 'spectator_no_team' });
+    assert.deepEqual(resolveTeamEdit({ ana: 3 }, seated, 4), { error: 'bad_team' });
+    for (const bad of [null, undefined, 'x', [1, 2]]) assert.deepEqual(resolveTeamEdit(bad, seated, 4), { error: 'bad_team' });
+    assert.deepEqual(resolveTeamEdit(JSON.parse('{"__proto__": 1}'), seated, 4), { error: 'not_in_room' });
+});
+
+test('a swap is between two players of different teams', () => {
+    const withLoose = { ...seated, loose: { team: null, role: 'player' } };
+    assert.equal(swapRefusal('ana', 'luis', withLoose), null);
+    assert.equal(swapRefusal('ana', 'host', withLoose), 'bad_team', 'same team');
+    assert.equal(swapRefusal('ana', 'ana', withLoose), 'bad_team');
+    assert.equal(swapRefusal('ana', 'loose', withLoose), 'bad_team', 'he has no place to give');
+    assert.equal(swapRefusal('loose', 'luis', withLoose), 'forbidden');
+    assert.equal(swapRefusal('ana', 'spec', withLoose), 'spectator_no_team');
+    assert.equal(swapRefusal('ana', 'gone', withLoose), 'not_in_room');
+});
+
+test('what the new team frames share is refused in this order', () => {
+    const fine = { actorId: 'h', hostId: 'h', hostOnly: true, inGame: false, playingSeats: 4, tournament: false, quickMatch: false };
+    assert.equal(teamActionRefusal(fine), null);
+    assert.equal(teamActionRefusal({ ...fine, actorId: 'x', hostOnly: false }), null, 'a swap is anybody\'s');
+    assert.equal(teamActionRefusal({ ...fine, actorId: 'x', inGame: true, playingSeats: 2, tournament: true }), 'forbidden');
+    assert.equal(teamActionRefusal({ ...fine, inGame: true, playingSeats: 2, tournament: true }), 'game_in_progress');
+    assert.equal(teamActionRefusal({ ...fine, playingSeats: 2, tournament: true }), 'team_not_supported');
+    assert.equal(teamActionRefusal({ ...fine, tournament: true }), 'tournament_side_locked');
+    assert.equal(teamActionRefusal({ ...fine, quickMatch: true }), 'team_not_supported');
+});
+
+test('the teams survive a change of size while both fit in it', () => {
+    const two = [{ team: 1 as const }, { team: 1 as const }, { team: 2 as const }, { team: 2 as const }];
+    const three = [{ team: 1 as const }, { team: 1 as const }, { team: 1 as const }, { team: 2 as const }];
+    assert.equal(teamsFit(6, two), true, '2v2 to 3v3');
+    assert.equal(teamsFit(4, three), false, 'three on one side of a 2v2');
+    assert.equal(teamsFit(4, two), true);
+    assert.equal(teamsFit(2, two), false, 'a 1v1 has no teams');
+    assert.equal(teamsFit(8, two), false);
 });

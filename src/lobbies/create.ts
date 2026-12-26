@@ -94,8 +94,68 @@ export function playingSeatsOf(maxPlayers: number, spectatorSlots: number): numb
     return maxPlayers - (spectatorSlots > 0 ? spectatorSlots : 0);
 }
 
+/** What decides a room's shape: the server's limits and the mod everybody entered with. */
+export interface RoomShapeLimits {
+    lobbyMaxPlayers: number;
+    rankedModIds: readonly string[];
+    modId: string;
+    /** Bound to a bracket slot or to a quick match (gameRules.ts). */
+    bound: boolean;
+}
+
+/** A room's shape as asked for. Every field is a request; anything malformed counts as not sent. */
+export interface RoomShapeAsk {
+    maxPlayers?: unknown;
+    spectatorSlots?: unknown;
+    competitive?: unknown;
+    gameRules?: unknown;
+}
+
+/** A room's shape as the server grants it. */
+export interface RoomShape {
+    maxPlayers: number;
+    spectatorSlots: number;
+    playingSeats: number;
+    competitive: boolean;
+    gameRules: number;
+}
+
+/**
+ * The shape a room gets, given what was asked: the ONE rule, used by the room that is being
+ * created and by the one the host changes while it is open (`room_settings`, design 162). The
+ * reason there is one is the header of this file: two copies is how they come to disagree, and
+ * here the disagreement would be a room that counts for the ladder with a shape nothing can rate.
+ *
+ * Competitive is a PROMISE — only this room's matches score, and the launcher holds the player to
+ * it (confirming Record Game, refusing to let the host leave before the result is in). Every mod
+ * shares the ladder unless the operator narrowed RANKED_MOD_IDS, and a mod outside that list
+ * cannot keep the promise, so the room is casual instead of refused. Both callers echo the
+ * EFFECTIVE value, which is how the launcher explains the downgrade without holding a copy of the
+ * ranked-mod list — that policy lives here and nowhere else.
+ */
+export function resolveRoomShape(asked: RoomShapeAsk, limits: RoomShapeLimits): RoomShape {
+    const seats = typeof asked.maxPlayers === 'number' && Number.isFinite(asked.maxPlayers)
+        ? Math.floor(asked.maxPlayers) : limits.lobbyMaxPlayers;
+    const maxPlayers = Math.min(limits.lobbyMaxPlayers, Math.max(2, seats));
+    const spectatorSlots = resolveSpectatorSlots(asked.spectatorSlots, maxPlayers);
+    const playingSeats = playingSeatsOf(maxPlayers, spectatorSlots);
+    const competitive = asked.competitive === true
+        && isRankedMod(limits.rankedModIds, limits.modId)
+        && COMPETITIVE_SIZES.includes(playingSeats);
+    return {
+        maxPlayers, spectatorSlots, playingSeats, competitive,
+        gameRules: resolveGameRules(asked.gameRules, { competitive, bound: limits.bound }),
+    };
+}
+
 /** An ordinary room's title limit — what `POST /lobbies` and a rename have always allowed. */
 export const ORDINARY_TITLE_MAX = 80;
+
+/** A room's title as it is stored, or null when it is too short. One rule for every path. */
+export function cleanRoomTitle(raw: unknown, max: number = ORDINARY_TITLE_MAX): string | null {
+    const title = String(raw ?? '').trim().slice(0, max);
+    return title.length < 3 ? null : title;
+}
 
 export interface CreateLobbyInput {
     title: string;
@@ -199,16 +259,19 @@ export async function createLobby(
     if (!input.title || !input.modId || !input.modCombinedHash) {
         throw Errors.BadRequest('title, mod_id and mod_combined_hash are required');
     }
-    const title = input.title.trim().slice(0, Math.max(3, input.titleMax ?? ORDINARY_TITLE_MAX));
-    if (title.length < 3) throw Errors.BadRequest('title too short');
+    const title = cleanRoomTitle(input.title, Math.max(3, input.titleMax ?? ORDINARY_TITLE_MAX));
+    if (title === null) throw Errors.BadRequest('title too short');
 
-    const maxPlayers = Math.min(
-        cfg.lobbyMaxPlayers,
-        Math.max(2, Number.isFinite(input.maxPlayers) ? input.maxPlayers! : cfg.lobbyMaxPlayers),
+    const tournamentMatchId = input.tournamentMatchId ?? null;
+    const matchmakingMatchId = input.matchmakingMatchId ?? null;
+    const bound = tournamentMatchId !== null || matchmakingMatchId !== null;
+    const { maxPlayers, spectatorSlots, competitive, gameRules } = resolveRoomShape(
+        {
+            maxPlayers: input.maxPlayers, spectatorSlots: input.spectatorSlots,
+            competitive: input.askedCompetitive, gameRules: input.gameRules,
+        },
+        { lobbyMaxPlayers: cfg.lobbyMaxPlayers, rankedModIds: cfg.rankedModIds, modId: input.modId, bound },
     );
-
-    const spectatorSlots = resolveSpectatorSlots(input.spectatorSlots, maxPlayers);
-    const playingSeats = playingSeatsOf(maxPlayers, spectatorSlots);
 
     await closePreviousRooms(ctx, userId);
 
@@ -222,29 +285,9 @@ export async function createLobby(
             { max_active_games: cfg.maxActiveGames });
     }
 
-    // Competitive is a PROMISE — only this room's matches score, and the launcher holds
-    // the player to it (confirming Record Game, refusing to let the host leave before the
-    // result is in). Every mod shares the ladder unless the operator narrowed RANKED_MOD_IDS,
-    // and a mod outside that list cannot keep the promise, so the room is created casual
-    // instead of failing. The response echoes the EFFECTIVE value, which is how the
-    // launcher explains the downgrade without holding a copy of the ranked-mod list —
-    // that policy lives here and nowhere else.
-    const askedCompetitive = input.askedCompetitive === true;
-    const competitive = askedCompetitive
-        && isRankedMod(cfg.rankedModIds, input.modId)
-        && COMPETITIVE_SIZES.includes(playingSeats)
-        ? 1 : 0;
-
     const lobbyId = shortId(8);
     const passwordHash = input.password ? await sha256Hex(input.password) : null;
     const isPrivate = passwordHash ? 1 : 0;
-    const tournamentMatchId = input.tournamentMatchId ?? null;
-    const matchmakingMatchId = input.matchmakingMatchId ?? null;
-    const bound = tournamentMatchId !== null || matchmakingMatchId !== null;
-    const gameRules = resolveGameRules(input.gameRules, {
-        competitive: competitive === 1,
-        bound,
-    });
     const friendsOnly = resolveFriendsOnly(input.friendsOnly, { bound });
 
     await ctx.db.batch([
@@ -259,7 +302,7 @@ export async function createLobby(
              VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'open', ?, ?, ?, ?, ?, ?)`,
         ).bind(
             lobbyId, userId, userId, title, input.modId, input.modCombinedHash,
-            maxPlayers, isPrivate, passwordHash, competitive, tournamentMatchId, spectatorSlots,
+            maxPlayers, isPrivate, passwordHash, competitive ? 1 : 0, tournamentMatchId, spectatorSlots,
             matchmakingMatchId, gameRules, friendsOnly ? 1 : 0,
         ),
         ctx.db.prepare(
@@ -307,7 +350,7 @@ export async function createLobby(
             ctx.globalChat.announceLobbyCreated({
                 id: lobbyId, title, modId: input.modId, maxPlayers,
                 hostUserId: userId, hostName, hostAvatar,
-                competitive: competitive === 1,
+                competitive,
                 gameRules,
                 friendsOnly,
                 onlyTo,
@@ -318,7 +361,7 @@ export async function createLobby(
             void announceLobbyCreated({
                 id: lobbyId, title, modId: input.modId, maxPlayers,
                 isPrivate: false, hostName, hostAvatar,
-                competitive: competitive === 1,
+                competitive,
                 gameRules,
             });
         }
@@ -334,7 +377,7 @@ export async function createLobby(
         current_players: 1,
         is_private: isPrivate === 1,
         status: 'open',
-        competitive: competitive === 1,
+        competitive,
         tournament_match_id: tournamentMatchId,
         matchmaking: matchmakingMatchId !== null,
         game_rules: gameRules,

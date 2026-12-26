@@ -2,7 +2,7 @@ import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { verifyJwt } from '../lib/jwt';
 import { isBanned } from '../middleware/auth';
-import { notifyRoomChanged, finalizeRoom } from './discordAnnounce';
+import { notifyRoomChanged, finalizeRoom, withdrawRoom } from './discordAnnounce';
 import { runFoundingHook } from '../matches/foundingHook';
 import { verifyCrash, normaliseRecordingOutcome, isNtstatusFailure } from '../elo/crashEvidence';
 import { DEFAULT_RATING, DEFAULT_RD } from '../elo/glicko2';
@@ -14,11 +14,17 @@ import { matchStakes, roomStakeFor, type RoomStake } from '../elo/stake';
 import { ladderRanks } from '../stats/rest';
 import { normalizeBadgeMode } from '../users/badgeMode';
 import { recordIpHash } from '../lib/ipHash';
-import { ORDINARY_TITLE_MAX } from './create';
-import { applyLanAuto, readLanAuto } from './lanAuto';
+import { sha256Hex } from '../lib/ids';
+import { sqliteTimestampToMs } from '../lib/time';
+import { noteLobbiesChanged } from '../global/lobbiesChanged';
+import { cleanRoomTitle } from './create';
+import { applyLanAuto, readLanAuto, readLanTeam } from './lanAuto';
+import { awaitsResult, planRoomSettings, type RoomSettings } from './roomSettings';
+import { SwapBoard, SWAP_TTL_MS, type SwapRequest } from './swapRequests';
 import {
-    parseTeam, roomOdds, startRefusal, teamsAtStart, teamsEnforcedFor, validateTeamChange,
-    type RoomOdds, type TeamNo,
+    parseTeam, resolveTeamEdit, roomOdds, shuffleTeams, startRefusal, swapRefusal, teamActionRefusal,
+    teamsAtStart, teamsEnforcedFor, teamsFit, validateTeamChange,
+    type RoomOdds, type TeamChangeError, type TeamMap, type TeamNo,
 } from './roomTeams';
 import { entrantSidesForMatch } from '../tournaments/store';
 import type { AppContext } from '../context';
@@ -96,6 +102,24 @@ export const GAME_EXIT_EVIDENCE_SQL =
       WHERE lobby_id = ? AND user_id = ?`;
 
 /**
+ * What `room_settings` reads before it changes a room: the row as it is NOW, not the room's cached
+ * shape, plus the seats taken by role (the rows the join counts) and whether the last game of the
+ * room already has its match: a room plays several, so one from before the last Start does not
+ * answer for it. Binds: lobby id.
+ */
+const ROOM_SETTINGS_SQL =
+    `SELECT l.title, l.mod_id, l.max_players, l.spectator_slots, l.competitive, l.game_rules,
+            l.friends_only, l.password_hash, l.status, l.started_at, l.ended_at,
+            l.tournament_match_id, l.matchmaking_match_id,
+            (SELECT COUNT(*) FROM lobby_members m
+              WHERE m.lobby_id = l.id AND m.role = 'spectator') AS watching,
+            (SELECT COUNT(*) FROM lobby_members m
+              WHERE m.lobby_id = l.id AND m.role <> 'spectator') AS playing,
+            EXISTS (SELECT 1 FROM matches x
+                     WHERE x.lobby_id = l.id AND x.created_at >= l.started_at) AS reported
+       FROM lobbies l WHERE l.id = ?`;
+
+/**
  * Per-lobby room state, in-process replacement for the Cloudflare
  * Durable Object that backed the same protocol on the Worker.
  *
@@ -128,9 +152,12 @@ interface AttachedSocket {
     chatWindowStart: number;
     chatWindowCount: number;
     /**
-     * What this launcher announced it understands in its hello (`features`). Only
-     * `room_teams` exists: a launcher that does not announce it cannot pick a team, so the
-     * room never demands one from it (src/lobbies/roomTeams.ts).
+     * What this launcher announced it understands in its hello (`features`):
+     *
+     * - `room_teams`: it can pick a team, so the room may demand one (src/lobbies/roomTeams.ts);
+     * - `room_stake`: it shows the points at stake;
+     * - `room_edit`: it knows the frames of design 162 (teams_set, swap_requested, swap_state,
+     *   room_settings_changed), which go to nobody else.
      */
     features: Set<string>;
 }
@@ -161,6 +188,14 @@ interface MemberEntry {
     /** Whether this member's game enters the LAN game by itself (src/lobbies/lanAuto.ts).
      *  Undefined until announced, and from any launcher older than the frame. */
     lanAuto?: boolean;
+    /** Whether that game also puts its player on his team by itself. Undefined the same way. */
+    lanTeam?: boolean;
+    /**
+     * This member's launcher announced `room_edit`: he can be asked to swap, and the kind of the
+     * room can change under him. The name is the wire's (`room_state` sends this object as it is),
+     * the one key here that is not camelCase. Absent from an older launcher.
+     */
+    room_edit?: true;
     /** The member's Discord avatar URL, so the roster can show their real photo
      * (read from users.avatar_url on join). Undefined when unknown. */
     avatarUrl?: string;
@@ -242,6 +277,14 @@ const LIVENESS_TIMEOUT_MS = 5 * 1000;
  * every configured webhook, so it can't be spammable.
  */
 const RENAME_MIN_GAP_MS = 2000;
+/** The same for `room_settings`, which costs a transaction, a Discord edit and everybody's attention. */
+const SETTINGS_MIN_GAP_MS = 2000;
+
+/** Who hears a room's teams change, and why they did: the part of `teams_set` that is not the teams. */
+type TeamsSaid =
+    | { how: 'shuffle'; same: boolean }
+    | { how: 'edit' }
+    | { how: 'swap'; with: string };
 
 class LobbyRoom {
     readonly lobbyId: string;
@@ -275,23 +318,34 @@ class LobbyRoom {
      * host), so this starts null and the first rename always goes through.
      */
     private lastTitle: string | null = null;
+    /** Wall-clock ms of the last accepted `room_settings`, for its throttle. */
+    private lastSettingsAt = 0;
+    /** Players asking each other to swap teams (src/lobbies/swapRequests.ts). */
+    private readonly swaps = new SwapBoard();
     /**
-     * The room's shape, read once from the lobby row: how many PLAYING seats it has (which says
-     * whether it has teams), and whether it is competitive. Null until the first hello.
+     * The room's shape, from the lobby row: how many PLAYING seats it has (which says whether it
+     * has teams), and whether it is competitive. Null until the first hello, and read again only
+     * when the host changes the room (handleRoomSettings).
      */
     private info: {
+        title: string;
+        maxPlayers: number;
+        spectatorSlots: number;
         playingSeats: number;
         competitive: boolean;
+        isPrivate: boolean;
         /** The bracket slot this room plays out, or null for an ordinary room. */
         tournamentMatchId: string | null;
+        /** The quick match opened it for two players: its shape and its teams are not theirs to change. */
+        quickMatch: boolean;
         /**
          * A tournament room's sides, from the bracket's frozen rosters (entrant 1 → Team 1).
          * Null for an ordinary room. When set, the server seats everybody and nobody moves.
          */
         sides: Record<string, TeamNo> | null;
-        /** The room's Game Rules (migration 0033); fixed at creation. */
+        /** The room's Game Rules (migration 0033). */
         gameRules: number;
-        /** For the host's friends only (migration 0038); fixed at creation. */
+        /** For the host's friends only (migration 0038). */
         friendsOnly: boolean;
     } | null = null;
     /** The IP hash each socket arrived with, recorded once its hello proves who it is. */
@@ -350,6 +404,7 @@ class LobbyRoom {
             if (this.members[attached.userId]) {
                 delete this.members[attached.userId];
             }
+            this.cancelSwaps(attached.userId);
             this.broadcast({ type: 'member_left', user_id: attached.userId }, ws);
             // One player fewer changes the odds (and may empty a team).
             this.broadcastOdds();
@@ -426,6 +481,27 @@ class LobbyRoom {
             case 'move_player':
                 await this.handleSetTeam(
                     ws, ctx, attached, typeof f.user_id === 'string' ? f.user_id : '', f.team);
+                break;
+            case 'shuffle_teams':
+                await this.handleShuffleTeams(ws, ctx, attached);
+                break;
+            case 'set_teams':
+                await this.handleSetTeams(ws, ctx, attached, f);
+                break;
+            case 'preview_teams':
+                await this.handlePreviewTeams(ws, ctx, attached, f);
+                break;
+            case 'swap_teams':
+                await this.handleSwapTeams(ws, ctx, attached, f);
+                break;
+            case 'swap_answer':
+                await this.handleSwapAnswer(ctx, attached, f);
+                break;
+            case 'swap_cancel':
+                this.handleSwapCancel(attached);
+                break;
+            case 'room_settings':
+                await this.handleRoomSettings(ws, ctx, attached, f);
                 break;
             case 'kick':
                 this.handleKick(ws, attached, f);
@@ -586,6 +662,8 @@ class LobbyRoom {
             radminIp: existing?.radminIp,
             ingameName: existing?.ingameName,
             lanAuto: existing?.lanAuto,
+            lanTeam: existing?.lanTeam,
+            room_edit: features.has('room_edit') ? true : undefined,
             avatarUrl: avatarUrl ?? existing?.avatarUrl,
             rating,
             rd,
@@ -623,6 +701,19 @@ class LobbyRoom {
             // Whether the room only lets the host's friends in, for every member's Invite
             // button: only the creator's launcher knew it. Absent until the room's row was read.
             ...(this.info ? { friends_only: this.info.friendsOnly } : {}),
+            // This server takes the frames of design 162. A launcher that does not see it keeps
+            // the controls it had.
+            room_edit: true,
+            // The rest of the room's shape, as room_settings_changed names it. The launcher read
+            // these from the rooms list before it joined, and now they can change in between:
+            // whoever arrives just after the host made the room competitive would otherwise not know.
+            ...(this.info ? {
+                title: this.info.title,
+                max_players: this.info.maxPlayers,
+                spectator_slots: this.info.spectatorSlots,
+                competitive: this.info.competitive,
+                is_private: this.info.isPrivate,
+            } : {}),
         });
         const m = this.members[userId]!;
         // Everybody BUT the member who joined receives this, so a ladder he is still being placed
@@ -646,6 +737,7 @@ class LobbyRoom {
             in_placement_team: m.inPlacementTeam,
             role,
             team,
+            room_edit: m.room_edit,
         }), ws);
         this.broadcastOdds(ws);
         // The points at stake: recomputed for everybody while the room waits, the frozen figure
@@ -656,19 +748,22 @@ class LobbyRoom {
 
     // ---------- room teams -----------------------------------------
 
-    /** Read the room's shape once. Best-effort: on failure the room simply has no teams. */
+    /** Read the room's shape, once. Best-effort: on failure the room simply has no teams. */
     private async loadInfo(ctx: AppContext): Promise<void> {
         if (this.info) return;
         try {
             const row = await ctx.db.prepare(
-                `SELECT max_players, spectator_slots, competitive, tournament_match_id, game_rules,
-                        friends_only
+                `SELECT title, max_players, spectator_slots, competitive, is_private,
+                        tournament_match_id, matchmaking_match_id, game_rules, friends_only
                    FROM lobbies WHERE id = ?`,
             ).bind(this.lobbyId).first<{
+                title: string;
                 max_players: number;
                 spectator_slots: number | null;
                 competitive: number;
+                is_private: number;
                 tournament_match_id: string | null;
+                matchmaking_match_id: string | null;
                 game_rules: number | null;
                 friends_only: number | null;
             }>();
@@ -681,9 +776,14 @@ class LobbyRoom {
                     ? await entrantSidesForMatch(ctx.db, tournamentMatchId)
                     : null;
                 this.info = {
+                    title: row.title,
+                    maxPlayers: row.max_players | 0,
+                    spectatorSlots: row.spectator_slots ?? 0,
                     playingSeats: Math.max(0, (row.max_players | 0) - (row.spectator_slots ?? 0)),
                     competitive: row.competitive === 1,
+                    isPrivate: row.is_private === 1,
                     tournamentMatchId,
+                    quickMatch: row.matchmaking_match_id != null,
                     sides: sides && Object.keys(sides).length > 0 ? sides : null,
                     gameRules: row.game_rules ?? 0,
                     friendsOnly: row.friends_only === 1,
@@ -837,14 +937,15 @@ class LobbyRoom {
             lockedSides: this.info?.sides ?? null,
         });
         if (err) {
-            this.sendError(ws, err, err === 'tournament_side_locked'
-                ? 'In a tournament room every player plays on the side of his own team.'
-                : `Team change refused: ${err}`);
+            this.sendTeamError(ws, err);
             return;
         }
         const target = this.members[targetId]!;
         if (target.team === team) return;
         target.team = team ?? null;
+        // Picking a side oneself only settles one's own swaps; the host moving somebody is the
+        // teams being rearranged, and every question asked about them is stale.
+        this.cancelSwaps(attached.userId === targetId ? targetId : null);
         try {
             await ctx.db.prepare(
                 `UPDATE lobby_members SET team = ? WHERE lobby_id = ? AND user_id = ?`,
@@ -855,6 +956,225 @@ class LobbyRoom {
         this.broadcast({ type: 'member_team', user_id: targetId, team: team ?? null, by: attached.userId }, null);
         this.broadcastOdds();
         if (this.startedAtMs === null) void this.refreshStakes(ctx);
+    }
+
+    private sendTeamError(ws: WebSocket, err: TeamChangeError): void {
+        this.sendError(ws, err, err === 'tournament_side_locked'
+            ? 'In a tournament room every player plays on the side of his own team.'
+            : `Team change refused: ${err}`);
+    }
+
+    // ---------- shuffling, moving several, swapping (design 162) ----
+
+    /** The refusals the new team frames share. True when one was sent. */
+    private refusesTeamAction(ws: WebSocket, attached: AttachedSocket, hostOnly: boolean): boolean {
+        const err = teamActionRefusal({
+            actorId: attached.userId,
+            hostId: this.hostUserId,
+            hostOnly,
+            inGame: this.startedAtMs !== null,
+            playingSeats: this.info?.playingSeats ?? 0,
+            tournament: !!this.info?.tournamentMatchId,
+            quickMatch: this.info?.quickMatch ?? false,
+        });
+        if (err) this.sendTeamError(ws, err);
+        return err !== null;
+    }
+
+    /** Every player's side right now, null for one who has none. */
+    private teamsNow(): TeamMap {
+        const out: TeamMap = {};
+        for (const p of this.playersInRoom()) out[p.id] = p.team ?? null;
+        return out;
+    }
+
+    /**
+     * The `teams_set` frame as the room stands. The odds are exactly what `room_odds` says: absent
+     * whenever roomOdds withholds them, because a percentage about a hidden rating gives it back
+     * (src/elo/placementPrivacy.ts). Never worked out here.
+     */
+    private teamsFrame(by: string, said: TeamsSaid): object {
+        return {
+            type: 'teams_set', teams: this.teamsNow(), by, ...said,
+            odds: this.currentOdds().teams ?? undefined,
+        };
+    }
+
+    /**
+     * Give everybody named his new side and tell the room. EVERY launcher gets one `member_team`
+     * per player who moved, as if each had been moved by hand, so an older one never draws teams
+     * nobody has; `teams_set` follows for the ones that know it, and is where the chat line comes
+     * from. Nobody's "ready" is touched: the room is the same one he said ready to.
+     */
+    private async changeTeams(
+        ctx: AppContext, next: Readonly<TeamMap>, by: string, said: TeamsSaid,
+    ): Promise<void> {
+        const moved = Object.entries(next).filter(([id, team]) => (this.members[id]?.team ?? null) !== team);
+        this.cancelSwaps(null);
+        for (const [id, team] of moved) this.members[id]!.team = team;
+        try {
+            await ctx.db.batch(moved.map(([id, team]) => ctx.db.prepare(
+                `UPDATE lobby_members SET team = ? WHERE lobby_id = ? AND user_id = ?`,
+            ).bind(team, this.lobbyId, id)));
+        } catch {
+            // As in handleSetTeam: the room in memory is what the players see.
+        }
+        for (const [id, team] of moved) this.broadcast({ type: 'member_team', user_id: id, team, by }, null);
+        this.broadcastTo('room_edit', this.teamsFrame(by, said));
+        this.broadcastOdds();
+        if (this.startedAtMs === null) void this.refreshStakes(ctx);
+    }
+
+    /** `shuffle_teams`: two even teams, at random (roomTeams.shuffleTeams). */
+    private async handleShuffleTeams(ws: WebSocket, ctx: AppContext, attached: AttachedSocket): Promise<void> {
+        await this.loadInfo(ctx);
+        if (this.refusesTeamAction(ws, attached, true)) return;
+        const players = this.playersInRoom();
+        const need = this.info?.playingSeats ?? 0;
+        const result = shuffleTeams(need, players, this.hostUserId);
+        if (!result) {
+            this.sendError(ws, 'teams_not_full', 'The teams can be shuffled once the room is full',
+                { have: players.length, need });
+            return;
+        }
+        const said = { how: 'shuffle', same: result.same } as const;
+        // Nothing moved, so there is nothing to tell an older launcher and no swap to call off. The
+        // others still hear it, or the host would think his press was lost.
+        if (result.same) this.broadcastTo('room_edit', this.teamsFrame(attached.userId, said));
+        else await this.changeTeams(ctx, result.teams, attached.userId, said);
+    }
+
+    /** `set_teams`: the host's edit of several at once, all of it or none. */
+    private async handleSetTeams(
+        ws: WebSocket, ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        await this.loadInfo(ctx);
+        if (this.refusesTeamAction(ws, attached, true)) return;
+        const edit = resolveTeamEdit(frame.teams, this.members, this.info?.playingSeats ?? 0);
+        if ('error' in edit) {
+            this.sendTeamError(ws, edit.error);
+            return;
+        }
+        const now = this.teamsNow();
+        if (Object.entries(edit.teams).every(([id, team]) => now[id] === team)) {
+            // Somebody else already left them like that: his editor is waiting for an answer, and
+            // the room has nothing to hear.
+            this.send(ws, this.teamsFrame(attached.userId, { how: 'edit' }));
+            return;
+        }
+        await this.changeTeams(ctx, edit.teams, attached.userId, { how: 'edit' });
+    }
+
+    /**
+     * `preview_teams`: how these teams would do, to the host alone. It changes nothing. The odds go
+     * through roomOdds over the whole room, so they are hidden for the same players as the room's
+     * own: trying line-ups must not be a way to solve for a rating nobody is shown.
+     */
+    private async handlePreviewTeams(
+        ws: WebSocket, ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        await this.loadInfo(ctx);
+        if (this.refusesTeamAction(ws, attached, true)) return;
+        const seats = this.info?.playingSeats ?? 0;
+        const edit = resolveTeamEdit(frame.teams, this.members, seats);
+        if ('error' in edit) {
+            this.sendTeamError(ws, edit.error);
+            return;
+        }
+        const odds = roomOdds(seats, this.playersInRoom().map((p) => ({ ...p, team: edit.teams[p.id] })));
+        this.send(ws, { type: 'teams_preview', teams: edit.teams, odds: odds.teams ?? undefined });
+    }
+
+    /**
+     * `swap_teams`: trade places with somebody on the other team. The host just does it, older
+     * launcher or not, since he may move anybody; everybody else asks (src/lobbies/swapRequests.ts).
+     */
+    private async handleSwapTeams(
+        ws: WebSocket, ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        await this.loadInfo(ctx);
+        if (this.refusesTeamAction(ws, attached, false)) return;
+        const from = attached.userId;
+        const to = typeof frame.user_id === 'string' ? frame.user_id : '';
+        const err = swapRefusal(from, to, this.members);
+        if (err) {
+            this.sendTeamError(ws, err);
+            return;
+        }
+        if (from === this.hostUserId) {
+            await this.swapPlaces(ctx, from, to);
+            return;
+        }
+        const refused = this.swaps.refusalFor(from, to, this.members[to]!.room_edit === true, Date.now());
+        if (refused) {
+            const { code, ...details } = refused;
+            this.sendError(ws, code, `Swap refused: ${code}`, Object.keys(details).length > 0 ? details : undefined);
+            return;
+        }
+        const request = this.swaps.ask(from, to);
+        // take() is false when it already ended some other way, so the timer needs no cancelling.
+        setTimeout(() => {
+            if (this.swaps.take(request)) this.endSwap(request, 'expired');
+        }, SWAP_TTL_MS).unref?.();
+        this.sendTo(to, { type: 'swap_requested', from });
+        this.sendTo(from, { type: 'swap_state', to, state: 'waiting' });
+    }
+
+    /** `swap_answer`: yes or no, from the one who was asked. */
+    private async handleSwapAnswer(
+        ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        const from = typeof frame.from === 'string' ? frame.from : '';
+        const to = attached.userId;
+        const request = this.swaps.find(from, to);
+        if (!request) {
+            // It ended while he was answering: say so again, so his window stops asking.
+            this.sendTo(to, { type: 'swap_state', from, to, state: 'cancelled' });
+            return;
+        }
+        this.swaps.take(request);
+        if (frame.accept !== true) {
+            this.swaps.noteRefusal(request, Date.now());
+            this.endSwap(request, 'declined');
+            return;
+        }
+        // Everything that could make this untrue ends the request first, so it is only a last look.
+        if (this.startedAtMs !== null || swapRefusal(from, to, this.members)) {
+            this.endSwap(request, 'cancelled');
+            return;
+        }
+        await this.swapPlaces(ctx, from, to);
+        // After the teams: "you are on team 2 now" is written from where he already is.
+        this.endSwap(request, 'accepted');
+    }
+
+    /** `swap_cancel`: whoever asked takes it back. */
+    private handleSwapCancel(attached: AttachedSocket): void {
+        const request = this.swaps.askedBy(attached.userId);
+        if (request && this.swaps.take(request)) this.endSwap(request, 'cancelled');
+    }
+
+    private async swapPlaces(ctx: AppContext, a: string, b: string): Promise<void> {
+        const teamA = this.members[a]!.team ?? null;
+        const teamB = this.members[b]!.team ?? null;
+        await this.changeTeams(ctx, { [a]: teamB, [b]: teamA }, a, { how: 'swap', with: b });
+    }
+
+    /** End the swaps `userId` is part of, or all of them with null: the teams they were about moved. */
+    private cancelSwaps(userId: string | null): void {
+        for (const request of this.swaps.drop(userId)) this.endSwap(request, 'cancelled');
+    }
+
+    /**
+     * Tell the two of a request how it ended, and nobody else. Whoever asked hears the state. Whoever
+     * was ASKED hears only that it is over, and only when it was not his own answer that ended it:
+     * without that his window would go on asking about somebody who left, or changed his mind.
+     */
+    private endSwap(r: SwapRequest, state: 'accepted' | 'declined' | 'expired' | 'cancelled'): void {
+        this.sendTo(r.from, { type: 'swap_state', to: r.to, state });
+        if (state === 'expired' || state === 'cancelled') {
+            this.sendTo(r.to, { type: 'swap_state', from: r.from, to: r.to, state: 'cancelled' });
+        }
     }
 
     private async handleChat(
@@ -979,11 +1299,13 @@ class LobbyRoom {
     ): void {
         const auto = readLanAuto(frame);
         if (auto === null) return;
-        if (!applyLanAuto(this.members[attached.userId], auto)) return;
+        const team = readLanTeam(frame);
+        if (!applyLanAuto(this.members[attached.userId], auto, team)) return;
         this.broadcast({
             type: 'member_lan_auto',
             user_id: attached.userId,
             lan_auto: auto,
+            lan_team: team,
         }, null);
     }
 
@@ -1099,12 +1421,16 @@ class LobbyRoom {
         await this.refreshStakes(ctx, { final: true });
         this.startedAtMs = Date.now();
         const startsAtMs = this.startedAtMs + LobbyRoom.COUNTDOWN_MS;
+        this.cancelSwaps(null);
         this.broadcast({
             type: 'game_countdown',
             starts_at_ms: startsAtMs,
             duration_ms: LobbyRoom.COUNTDOWN_MS,
             // The line-ups everyone must pick in the game, for the countdown's reminder. Null
-            // for a 1v1, or a room whose teams were not chosen here.
+            // for a 1v1, or a room whose teams were not chosen here. All of them or nothing: in a
+            // casual room picking a side is optional, and with somebody undecided this stays null,
+            // since an installed launcher would read half a line-up as the whole one. A newer one
+            // takes its player's own side from the roster.
             teams,
         }, null);
     }
@@ -1348,7 +1674,7 @@ class LobbyRoom {
 
     /**
      * Host renames the room while it's already open. The new title is validated
-     * with the SAME rule as room creation (rest.ts: trim → 80 chars → min 3) —
+     * with the SAME rule as room creation (create.ts, cleanRoomTitle) —
      * a name must obey one limit no matter which path set it.
      *
      * Broadcast with `exclude: null` so the sender gets it too: the server is
@@ -1378,8 +1704,8 @@ class LobbyRoom {
             return;
         }
 
-        const title = String(frame.title ?? '').trim().slice(0, ORDINARY_TITLE_MAX);
-        if (title.length < 3) {
+        const title = cleanRoomTitle(frame.title);
+        if (title === null) {
             this.sendError(ws, 'bad_title', 'title too short');
             return;
         }
@@ -1404,7 +1730,170 @@ class LobbyRoom {
         }
 
         this.lastTitle = title;
+        if (this.info) this.info.title = title;
         this.broadcast({ type: 'room_renamed', title, by: attached.userId }, null);
+    }
+
+    /**
+     * `room_settings`: the host changes the open room (src/lobbies/roomSettings.ts says what may
+     * change and why not). One transaction, then everybody is told what the server GRANTED, which
+     * is not always what was asked: a room can stay casual because its mod does not rank.
+     *
+     * A change of kind, seats or rules takes everybody's "ready" off, so nobody plays for rating on
+     * a yes he gave to another game.
+     */
+    private async handleRoomSettings(
+        ws: WebSocket, ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        if (this.hostUserId !== attached.userId) {
+            this.sendError(ws, 'forbidden', 'Only the host can change the room');
+            return;
+        }
+        const by = attached.userId;
+        try {
+            const row = await ctx.db.prepare(ROOM_SETTINGS_SQL).bind(this.lobbyId).first<{
+                title: string; mod_id: string; max_players: number; spectator_slots: number | null;
+                competitive: number; game_rules: number | null; friends_only: number | null;
+                password_hash: string | null; status: string; started_at: string | null; ended_at: string | null;
+                tournament_match_id: string | null; matchmaking_match_id: string | null;
+                watching: number; playing: number; reported: number;
+            }>();
+            if (!row || row.status === 'closed') return; // it ended under him and his socket is closing
+            // The row as well as the room's own clock: a restart forgets the clock, not the match.
+            if (this.startedAtMs !== null || row.status === 'in_game') {
+                this.sendError(ws, 'game_in_progress', 'The room cannot change while a game is on');
+                return;
+            }
+            if (row.tournament_match_id || row.matchmaking_match_id) {
+                this.sendError(ws, 'room_fixed', 'This room keeps the shape it was opened with');
+                return;
+            }
+
+            const now: RoomSettings = {
+                title: row.title,
+                maxPlayers: row.max_players,
+                spectatorSlots: row.spectator_slots ?? 0,
+                competitive: row.competitive === 1,
+                gameRules: row.game_rules ?? 0,
+                friendsOnly: row.friends_only === 1,
+                passwordHash: row.password_hash,
+            };
+            const planned = planRoomSettings({
+                asked: frame,
+                passwordHash: typeof frame.password !== 'string' ? undefined
+                    : frame.password === '' ? null : await sha256Hex(frame.password),
+                now,
+                limits: {
+                    lobbyMaxPlayers: ctx.config.lobbyMaxPlayers,
+                    rankedModIds: ctx.config.rankedModIds,
+                    modId: row.mod_id,
+                },
+                inside: { playing: row.playing, watching: row.watching },
+                notUpdated: Object.entries(this.members).filter(([, m]) => !m.room_edit).map(([id]) => id),
+            });
+            if ('refusal' in planned) {
+                const { code, ...details } = planned.refusal;
+                this.sendError(ws, code, `Room change refused: ${code}`,
+                    Object.keys(details).length > 0 ? details : undefined);
+                return;
+            }
+            const { next, changed, shapeChanged, playingSeats } = planned.plan;
+            const settingsFrame = () => ({
+                type: 'room_settings_changed',
+                title: next.title,
+                max_players: next.maxPlayers,
+                spectator_slots: next.spectatorSlots,
+                competitive: next.competitive,
+                game_rules: next.gameRules,
+                friends_only: next.friendsOnly,
+                // Whether there is one, never which: the password is in no frame.
+                is_private: next.passwordHash !== null,
+                changed,
+                ready_cleared: shapeChanged,
+                teams: this.teamsNow(),
+                by,
+            });
+            if (changed.length === 0) {
+                // Nothing to do, but he is waiting to hear it, above all when he asked for a
+                // competitive room and this mod does not rank. Nobody else needs to know.
+                this.send(ws, settingsFrame());
+                return;
+            }
+
+            // Only the ladder's own promise is held back, and only while a result can still arrive.
+            const lastStartMs = sqliteTimestampToMs(row.started_at);
+            if (now.competitive && !next.competitive && awaitsResult({
+                startedAtMs: lastStartMs, endedAtMs: sqliteTimestampToMs(row.ended_at), reported: row.reported === 1,
+            }, Date.now())) {
+                this.sendError(ws, 'game_in_progress', 'The last competitive game is still waiting for its result');
+                return;
+            }
+            if (Date.now() - this.lastSettingsAt < SETTINGS_MIN_GAP_MS) {
+                this.sendError(ws, 'settings_too_fast', 'Wait a moment before changing the room again');
+                return;
+            }
+
+            const keepTeams = !shapeChanged || teamsFit(playingSeats, this.playersInRoom());
+            const writes = [ctx.db.prepare(
+                `UPDATE lobbies SET title = ?, max_players = ?, spectator_slots = ?, competitive = ?,
+                                    game_rules = ?, friends_only = ?, is_private = ?, password_hash = ?
+                  WHERE id = ?`,
+            ).bind(next.title, next.maxPlayers, next.spectatorSlots, next.competitive ? 1 : 0, next.gameRules,
+                next.friendsOnly ? 1 : 0, next.passwordHash === null ? 0 : 1, next.passwordHash, this.lobbyId)];
+            if (next.competitive && !now.competitive && lastStartMs !== null) {
+                // A game already played here was casual, and a report of it that arrives now would
+                // read a competitive room and be rated. What Start froze goes, and only a new Start
+                // puts it back; an empty roster is one no player is in, never "unknown".
+                writes.push(ctx.db.prepare(
+                    `UPDATE lobbies SET started_at = NULL, ended_at = NULL, teams_at_start = NULL,
+                                        roster_at_start = '[]' WHERE id = ?`,
+                ).bind(this.lobbyId));
+            }
+            if (shapeChanged) {
+                writes.push(ctx.db.prepare(`UPDATE lobby_members SET is_ready = 0 WHERE lobby_id = ?`).bind(this.lobbyId));
+            }
+            if (!keepTeams) {
+                writes.push(ctx.db.prepare(`UPDATE lobby_members SET team = NULL WHERE lobby_id = ?`).bind(this.lobbyId));
+            }
+            await ctx.db.batch(writes);
+
+            this.lastSettingsAt = Date.now();
+            this.lastTitle = next.title;
+            const before = this.info;
+            this.info = null;
+            await this.loadInfo(ctx);
+            this.info ??= before;
+            this.cancelSwaps(null);
+
+            // To strangers the room closed: its Discord message stops inviting. Otherwise it follows
+            // the change. Before the frames, because a rename among them would edit it once more.
+            const open = (s: RoomSettings) => s.passwordHash === null && !s.friendsOnly;
+            if (open(now) && !open(next)) withdrawRoom(this.lobbyId);
+            else notifyRoomChanged(this.lobbyId, {
+                title: next.title, maxPlayers: next.maxPlayers, competitive: next.competitive, gameRules: next.gameRules,
+            });
+
+            // The frames everybody knows first, as when the teams change.
+            for (const [id, m] of Object.entries(this.members)) {
+                if (!keepTeams && m.team) {
+                    m.team = null;
+                    this.broadcast({ type: 'member_team', user_id: id, team: null, by }, null);
+                }
+                if (shapeChanged && m.ready) {
+                    m.ready = false;
+                    this.broadcast({ type: 'member_ready', user_id: id, ready: false }, null);
+                }
+            }
+            if (changed.includes('title')) this.broadcast({ type: 'room_renamed', title: next.title, by }, null);
+            this.broadcastTo('room_edit', settingsFrame());
+            this.broadcastOdds();
+            void this.refreshStakes(ctx);
+            noteLobbiesChanged();
+        } catch (err) {
+            // Unlike a rename he has a window open waiting for the answer.
+            console.warn('room settings: could not change', this.lobbyId, err);
+            this.sendError(ws, 'internal', 'The room could not be changed');
+        }
     }
 
     // ---------- host migration / disconnect cleanup ---------------
@@ -1591,6 +2080,25 @@ class LobbyRoom {
             if (ws.readyState !== 1 /* OPEN */) continue;
             try { ws.send(JSON.stringify(build(attached.userId))); }
             catch { this.attached.delete(ws); }
+        }
+    }
+
+    /**
+     * A frame only the launchers that announced `feature` know. Not a broadcast: an older launcher
+     * must be told the same thing with the frames it has, and that is the caller's to do first.
+     */
+    private broadcastTo(feature: string, frame: object): void {
+        for (const [ws, attached] of this.attached) {
+            if (ws.readyState === 1 /* OPEN */ && attached.features.has(feature)) this.send(ws, frame);
+        }
+    }
+
+    /** A `room_edit` frame for one person, on every socket of his that knows it. */
+    private sendTo(userId: string, frame: object): void {
+        for (const [ws, attached] of this.attached) {
+            if (attached.userId === userId && ws.readyState === 1 && attached.features.has('room_edit')) {
+                this.send(ws, frame);
+            }
         }
     }
 

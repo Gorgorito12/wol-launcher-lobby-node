@@ -46,6 +46,7 @@ import { uuid, shortId } from '../lib/ids';
 import { requireAuth, requireTournamentOwner, requireTournamentManager } from '../middleware/auth';
 import { ipRateLimit, userRateLimit, Limits } from '../middleware/rateLimit';
 import { createLobby } from '../lobbies/create';
+import { finalizeRoom } from '../lobbies/discordAnnounce';
 import { isRankedMod } from '../elo/ratability';
 import { effectiveRatings, type EffectiveRating } from '../elo/ladder';
 import type { AppContext } from '../context';
@@ -838,6 +839,8 @@ export function registerTournamentsRest(app: FastifyInstance, ctx: AppContext): 
                 `DELETE FROM lobby_members WHERE lobby_id = ?`,
             ).bind(stale.id).run();
             ctx.rooms.close(stale.id, 4006, 'lobby_closed');
+            // Every path that ends a room says so, or the rooms list keeps it until the next poll.
+            finalizeRoom(stale.id);
         }
 
         await store.touch(ctx.db, id);

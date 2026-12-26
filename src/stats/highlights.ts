@@ -92,6 +92,35 @@ export function previousMonth(month: string): string {
     return monthOf(b.startMs - 1);
 }
 
+/** Whether somebody may ask for this month: well written, a real one, and already begun. */
+export function isAskableMonth(month: string, nowMs: number): boolean {
+    return /^\d{4}-(0[1-9]|1[0-2])$/.test(month) && month <= monthOf(nowMs);
+}
+
+/** A month somebody can choose, and how many rated matches it had. */
+export interface MonthTotal {
+    month: string;
+    total_rated: number;
+}
+
+/**
+ * The months with rated matches, oldest first, for the launcher's calendar. Counted from the same rows
+ * and by the same boundary as {@link computeHighlights}, so a month's number in the calendar is the one
+ * its page says. A month with none is left out.
+ */
+export function monthTotals(rows: readonly HighlightRow[]): MonthTotal[] {
+    const byMonth = new Map<string, Set<string>>();
+    for (const r of rows) {
+        const month = monthOf(r.atMs);
+        const matches = byMonth.get(month) ?? new Set<string>();
+        matches.add(r.match_id);
+        byMonth.set(month, matches);
+    }
+    return [...byMonth.entries()]
+        .map(([month, matches]) => ({ month, total_rated: matches.size }))
+        .sort((a, b) => (a.month < b.month ? -1 : 1));
+}
+
 /** One rated participation, with its ordinal on that ladder (1 = the player's first rated match). */
 export interface HighlightRow {
     user_id: string;

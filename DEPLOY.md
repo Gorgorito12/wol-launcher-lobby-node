@@ -307,7 +307,9 @@ plumbing (`set_radmin_ip` → `member_net`) — all live in
 `src/lobbies/LobbyRoom.ts` + `src/lobbies/rest.ts` over the existing
 `/lobbies/:id/ws` route, so they shipped with nothing but a pull + restart
 (deploy them **together with the matching launcher** — the new WS frames are
-ignored by old clients). Another example: the **global chat** is a WebSocket
+ignored by old clients). The **room of teams** (shuffle, swap, changing an open
+room; last section) is the same kind, and its frames are not even sent to a
+launcher that does not announce `room_edit`. Another example: the **global chat** is a WebSocket
 room at `/global/ws`
 held in memory (`src/global/GlobalChatRoom.ts`); it rides the existing
 nginx `location /` upgrade block, so nginx is untouched, and its limits
@@ -1556,3 +1558,57 @@ it only adds a column, `users.profile_cover` (`auto` by default, or a war medal'
   and the searchers of a quick match carry `rd`.
 - `GET /matches` takes `civ`, and names it in `filters`: the launcher shows "Matches to watch" only
   when it is there.
+
+## The room of teams: shuffle, swap, change the open room (design 162, 2026-12-26)
+
+Code only: no migration, no new dependency, no setting. Deploy the server first: the launcher
+shows the new controls when `room_state` says `room_edit: true`, and keeps the old ones otherwise.
+Everything here is on `/lobbies/:id/ws`.
+
+**Who receives it.** A launcher announces `room_edit` in the `features` of its hello, and only
+those receive the frames below. An older one in the same room is told the same thing with the
+frames it has always had: one `member_team` per player who moved, `member_ready` with `false`,
+`room_renamed`. `room_edit: true` also marks each member who announced it, in `room_state` and in
+`member_joined`.
+
+**Teams.** All of them are refused with `game_in_progress`, `team_not_supported` (a room without
+teams, or a quick match) and `tournament_side_locked`; the first three also with `forbidden` for
+anybody but the host.
+- `shuffle_teams`: one of the even splits at random, never more than 5 points from the best one
+  (`SHUFFLE_SLACK`), never the one already on unless there is no other (`same: true`). The host
+  keeps his side. `teams_not_full` until the room is full.
+- `set_teams { teams }`: several players at once, all of it or none.
+- `preview_teams { teams }`: answered to the host alone with `teams_preview { teams, odds? }`.
+- `swap_teams { user_id }`: the host swaps at once. Anybody else asks: the other player gets
+  `swap_requested { from }` and answers `swap_answer { from, accept }`; whoever asked follows it
+  with `swap_state { to, state }` and may withdraw it with `swap_cancel`. It lasts 30 seconds, one
+  at a time per person, and ends when either leaves, the teams move, the room changes or the game
+  starts. Errors: `swap_busy`, `swap_wait` (`retry_after`, after a no), `swap_needs_update`.
+- The teams that result reach everybody as `teams_set { teams, by, how, with?, same?, odds? }`.
+  `odds` follows `room_odds`: absent while anybody in the room is being placed or keeps his rating
+  private.
+
+**The open room.** `room_settings { title?, max_players?, spectator_slots?, competitive?,
+game_rules?, friends_only?, password? }`, from the host. What the room IS afterwards goes out as
+`room_settings_changed`, never what was asked: a competitive room of a mod outside
+`RANKED_MOD_IDS` stays casual, as when it is created (one rule, `resolveRoomShape`). The mod never
+changes. A field that is missing is not touched, and `password: ""` takes the password off.
+- Changing the kind, the seats or the rules takes everybody's "ready" off, and the teams too when
+  they do not fit the new size.
+- Errors: `forbidden`, `game_in_progress`, `room_fixed` (tournament and quick-match rooms),
+  `bad_title`, `room_too_small` (`have`, `need`, `role`), `members_need_update` (`user_ids`: they
+  are inside with a launcher that could not learn the new kind; only the name and who may enter can
+  change meanwhile), `settings_too_fast` (one every 2 seconds).
+- A competitive room whose last game was never reported cannot become casual (`game_in_progress`),
+  or a host who has just lost would only have to change it. A casual room that becomes competitive
+  forgets its last game, so a late report of that one is never rated.
+- `lobbies.competitive` is therefore what a room is NOW. What a match was played as is asked of
+  the match (`src/matches/playedAs.ts`).
+
+**Discord.** The room's message follows the name, the seats, the kind and the rules. When the room
+gets a password or becomes friends-only, its message is edited to "Closed" and forgotten; opening
+it again posts nothing new.
+
+**The dll.** `set_lan_auto { auto, team }` also says whether the player's game puts him on his team
+by itself. It is relayed as `lan_team` in `member_lan_auto` and `lanTeam` in `room_state`, and is
+absent, never `false`, from whoever did not say.

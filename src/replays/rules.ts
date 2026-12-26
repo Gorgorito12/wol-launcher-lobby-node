@@ -5,7 +5,7 @@ import { HttpError } from '../lib/errors';
  * (`rules.test.ts`) rather than discovered by a player whose recording silently went nowhere.
  */
 
-/** What the upload routes read about a match. `competitive` comes from the lobby row. */
+/** What the upload routes read about a match. */
 export interface ReplayMatchRow {
     id: string;
     host_user_id: string;
@@ -14,7 +14,8 @@ export interface ReplayMatchRow {
     replay_sha256: string | null;
     replay_key: string | null;
     replay_size_bytes: number | null;
-    /** `lobbies.competitive`; NULL when the lobby row is gone, which is "not known", never casual. */
+    /** What the match was played as (matches/playedAs.ts), not what its room is now; NULL when the
+     *  lobby row is gone, which is "not known", never casual. */
     competitive: number | null;
 }
 

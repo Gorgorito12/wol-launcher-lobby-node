@@ -6,11 +6,15 @@ import { Errors, HttpError } from '../lib/errors';
 import { WIN_AT, LOSS_AT } from '../elo/ratability';
 import { isRatingPrivate } from '../elo/ratingPrivacy';
 import { attachParticipants } from '../matches/rest';
+import { PLAYED_COMPETITIVE_SQL } from '../matches/playedAs';
 import { replayView } from '../replays/rules';
 import { decayRd, type RatingMode } from '../elo/glicko2';
 import { isInactive, orderPlacement, PLACEMENT_REQUIRED, placementRequired } from '../elo/placement';
 import { normaliseSqliteTimestamp, sqliteTimestampToMs } from '../lib/time';
-import { forCommunity, highlightsFor, monthOf, previousMonth, type Highlights } from './highlights';
+import {
+    computeHighlights, forCommunity, isAskableMonth, loadHighlightRows, monthBounds, monthOf, monthTotals, previousMonth,
+    type HighlightRow, type Highlights, type MonthTotal,
+} from './highlights';
 import { maybePostMonthlyHighlights } from './highlightsAnnounce';
 import { currentStreaks } from './currentStreaks';
 import { ratingPeaks } from './ratingPeaks';
@@ -478,8 +482,17 @@ let deckCache: { at: number; mod: string | null; payload: unknown } | null = nul
 /** The list of mods that have matches. Its own slot; it is tiny and asked once a page. */
 let modsCache: { at: number; payload: unknown } | null = null;
 
-/** The monthly highlights, memoised for five minutes: a few seconds of SQL, asked by everyone. */
-let highlightsCache: { at: number; current: string; payload: { current: Highlights; previous: Highlights } } | null = null;
+/**
+ * The monthly highlights, memoised for five minutes: a few seconds of SQL, asked by everyone. The rows
+ * of every month come in the one query, so any month is worked out from them, once, when somebody asks.
+ */
+let highlightsCache: {
+    at: number;
+    current: string;
+    rows: readonly HighlightRow[];
+    byMonth: Map<string, Highlights>;
+    months: MonthTotal[];
+} | null = null;
 const HIGHLIGHTS_CACHE_TTL_MS = 5 * 60_000;
 
 /** A civilization is listed once it has been played this many RATED 1v1s. One is enough to be
@@ -760,24 +773,40 @@ async function placementSize(ctx: AppContext, mode: 'default' | 'team'): Promise
     return row?.n ?? 0;
 }
 
-/** This month so far and the previous one, memoised for five minutes. Null on failure. */
-async function cachedHighlights(nowMs: number): Promise<{ current: Highlights; previous: Highlights } | null> {
+/** The rows behind every month, memoised for five minutes. Null on failure. */
+async function highlightsMemo(nowMs: number): Promise<NonNullable<typeof highlightsCache> | null> {
     const current = monthOf(nowMs);
     if (highlightsCache && highlightsCache.current === current
         && nowMs - highlightsCache.at < HIGHLIGHTS_CACHE_TTL_MS) {
-        return highlightsCache.payload;
+        return highlightsCache;
     }
     if (!statsCtx) return null;
     try {
-        const [cur, prev] = await Promise.all([
-            highlightsFor(statsCtx, current, nowMs),
-            highlightsFor(statsCtx, previousMonth(current), nowMs),
-        ]);
-        highlightsCache = { at: nowMs, current, payload: { current: cur, previous: prev } };
-        return highlightsCache.payload;
+        const rows = await loadHighlightRows(statsCtx, monthBounds(current).endMs);
+        highlightsCache = { at: nowMs, current, rows, byMonth: new Map(), months: monthTotals(rows) };
+        return highlightsCache;
     } catch {
         return null;
     }
+}
+
+function highlightsOf(memo: NonNullable<typeof highlightsCache>, month: string, nowMs: number): Highlights {
+    const known = memo.byMonth.get(month);
+    if (known) return known;
+    const made = computeHighlights(memo.rows, monthBounds(month), nowMs);
+    // Only a month that has matches is kept, so asking for years nobody played cannot fill the memory.
+    if (made.total_rated > 0 || month === memo.current) memo.byMonth.set(month, made);
+    return made;
+}
+
+/** This month so far and the previous one. Null on failure. */
+async function cachedHighlights(nowMs: number): Promise<{ current: Highlights; previous: Highlights } | null> {
+    const memo = await highlightsMemo(nowMs);
+    if (!memo) return null;
+    return {
+        current: highlightsOf(memo, memo.current, nowMs),
+        previous: highlightsOf(memo, previousMonth(memo.current), nowMs),
+    };
 }
 
 /**
@@ -1004,7 +1033,7 @@ export function registerStatsRest(app: FastifyInstance, ctx: AppContext): void {
             // `mod_id` and `created_at`, so an unqualified name here is ambiguous - including
             // the interpolated mod filter, which is why it reads `m.mod_id`.
             //
-            // `l.competitive` is what the ROOM was and `m.rated` is whether it scored; they are
+            // `competitive` is what the match was PLAYED as and `m.rated` is whether it scored; they are
             // different questions and a competitive match can be unrated. The flag is on the
             // lobby on purpose (migration 0007) so a client can never claim it, hence the join
             // rather than a column on `matches`. LEFT: `lobby_id` is nullable and old rows may
@@ -1013,7 +1042,7 @@ export function registerStatsRest(app: FastifyInstance, ctx: AppContext): void {
                 `SELECT m.id, m.mod_id, m.map_name, m.duration_seconds,
                         m.created_at AS reported_at,
                         m.rated, m.unrated_reason,
-                        l.competitive,
+                        ${PLAYED_COMPETITIVE_SQL} AS competitive,
                         m.replay_key, m.replay_uploaded_at, m.replay_size_bytes,
                         ${TOURNAMENT_REF_COLUMNS}
                    FROM matches m
@@ -1192,14 +1221,28 @@ export function registerStatsRest(app: FastifyInstance, ctx: AppContext): void {
      * with `leaders` — the top five of every highlight. The same five-minute memo as the
      * community payload, so both answers come from one computation. Fetched lazily, only when
      * that view opens, under its own rate-limit scope.
+     *
+     * With `?month=2026-10` the answer is that month alone, `{ month }`. The one without it also
+     * carries `months`, every month with rated matches and how many: a launcher that sees no
+     * `months` is talking to an older server and offers only the two (design 160).
      */
     app.get('/stats/highlights', {
         preHandler: [ipRateLimit(ctx, Limits.StatsHighlightsIp)],
-    }, async (_req, reply) => {
-        const payload = await cachedHighlights(Date.now());
-        if (!payload) throw new HttpError(503, 'highlights_unavailable', 'The highlights could not be computed.');
+    }, async (req, reply) => {
+        const nowMs = Date.now();
+        const asked = (req.query as { month?: unknown } | undefined)?.month;
+        if (asked !== undefined && (typeof asked !== 'string' || !isAskableMonth(asked, nowMs))) {
+            throw new HttpError(400, 'bad_month', 'The month must be written YYYY-MM and have begun.');
+        }
+        const memo = await highlightsMemo(nowMs);
+        if (!memo) throw new HttpError(503, 'highlights_unavailable', 'The highlights could not be computed.');
         reply.header('Cache-Control', 'public, max-age=60');
-        return payload;
+        if (typeof asked === 'string') return { month: highlightsOf(memo, asked, nowMs) };
+        return {
+            current: highlightsOf(memo, memo.current, nowMs),
+            previous: highlightsOf(memo, previousMonth(memo.current), nowMs),
+            months: memo.months,
+        };
     });
 
     app.get('/stats/civs', {

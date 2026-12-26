@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HttpError } from '../lib/errors';
+import { PLAYED_COMPETITIVE_SQL } from './playedAs';
 import {
     BROWSE_DEFAULT_LIMIT, BROWSE_MAX_LIMIT, browseCountSql, BROWSE_FILTERS, browseSql, decodeCursor, encodeCursor,
     likePattern, parseBrowseQuery, type BrowseFilters,
@@ -139,9 +140,9 @@ test('a civilization keeps the matches where somebody played it, whoever it was'
 
 test('kind, period and decided add their clauses; an unknown room is in neither kind', () => {
     const comp = browseSql({ ...NONE, kind: 'competitive' });
-    assert.match(comp.sql, /l\.competitive = 1/);
+    assert.ok(comp.sql.includes(`${PLAYED_COMPETITIVE_SQL} = 1`));
     const cas = browseSql({ ...NONE, kind: 'casual' });
-    assert.match(cas.sql, /l\.competitive = 0/);
+    assert.ok(cas.sql.includes(`${PLAYED_COMPETITIVE_SQL} = 0`));
     assert.doesNotMatch(cas.sql, /COALESCE|IS NULL/, 'a match whose lobby is gone must not count as casual');
 
     const week = browseSql({ ...NONE, days: 7 });
@@ -157,6 +158,7 @@ test('the count joins the lobby only when the kind needs it, and filters like th
     assert.doesNotMatch(plain.sql, /JOIN lobbies/);
     assert.deepEqual(plain.params, ['-30 days']);
     const kind = browseCountSql({ ...NONE, kind: 'competitive', cursor: { createdAt: '2026-10-09 18:00:00', id: 'm9' } });
-    assert.match(kind.sql, /^SELECT COUNT\(\*\) AS n FROM matches m LEFT JOIN lobbies l ON l\.id = m\.lobby_id WHERE l\.competitive = 1$/);
+    assert.equal(kind.sql,
+        `SELECT COUNT(*) AS n FROM matches m LEFT JOIN lobbies l ON l.id = m.lobby_id WHERE ${PLAYED_COMPETITIVE_SQL} = 1`);
     assert.deepEqual(kind.params, []);
 });
