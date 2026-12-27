@@ -329,14 +329,15 @@ async function placementCounts(db: Db, mode: RatingMode): Promise<{ ranked: numb
  * <p>`mutate` edits the stored rows and returns true to replay (src/elo/replay.ts rebuilds every
  * rating from the history), or false/null to abort. Both ladders are printed even when nothing
  * moved on one, because "(no rating moved)" is the confirmation that it touched nothing else.
- * `after`, when given, runs on the same database once the replay is done.</p>
+ * `after`, when given, runs on the same database once the replay is done. `mode` replays that
+ * ladder alone; the other is still printed, to show that it stayed where it was.</p>
  */
 async function withRatingChange(
     dbPath: string,
     label: string,
     mutate: (db: Db) => Promise<boolean | null>,
     after?: (db: Db) => Promise<void>,
-    opts: { top?: number } = {},
+    opts: { top?: number; mode?: RatingMode } = {},
 ): Promise<void> {
     const run = async (db: Db, real: boolean): Promise<void> => {
         const before = new Map<RatingMode, Map<string, RatingRow>>();
@@ -347,9 +348,9 @@ async function withRatingChange(
         }
         const go = await mutate(db);
         if (!go) return;
-        const { matches, refunds } = await recomputeLadder(db);
+        const { matches, refunds } = await recomputeLadder(db, { mode: opts.mode });
 
-        console.log(`Ladder rebuilt from the history: ${matches} rated match(es), ${refunds} refund line(s).`);
+        console.log(`${opts.mode === 'team' ? 'Team ladder' : 'Ladder'} rebuilt from the history: ${matches} rated match(es), ${refunds} refund line(s).`);
         for (const l of LADDERS) {
             console.log(`${l.label}:`);
             const moved = printRatingDiff(before.get(l.mode) ?? new Map(), await readRatings(db, l.mode), opts.top ?? 0);
@@ -1049,7 +1050,8 @@ export async function decideTeamMatch(
 }
 
 /**
- * Rate a stored 2v2 or 3v3 by naming its losing side, then replay both ladders. See
+ * Rate a stored 2v2 or 3v3 by naming its losing side, then replay the TEAM ladder only: whatever a
+ * full replay would do to the 1v1s is no part of deciding this match. See
  * {@link decideTeamMatch} for the rules. Players are given comma-separated; use the id for
  * anyone whose display name contains a comma.
  */
@@ -1078,7 +1080,7 @@ async function cmdMatchDecideTeam(dbPath: string): Promise<void> {
             ?? (d.was.rated === 1 ? 'rated' : d.was.rated === 0 ? 'unrated' : 'unknown');
         console.log(`Match ${id}: winners ${names(d.winners)}; losers ${names(d.losers)}; was '${was}'.`);
         return true;
-    });
+    }, undefined, { mode: 'team' });
 }
 
 async function cmdMatchVoid(dbPath: string): Promise<void> {
@@ -1775,7 +1777,7 @@ function usage(): void {
   match:decide <id> --winner <player>       settle a stuck match, then replay the ladder
   match:decide-team <id> --losers <a,b[,c]>
                                             rate a stored 2v2/3v3 from its recordings by
-                                            naming the losing side, then replay both ladders
+                                            naming the losing side, then replay the team ladder
   match:void <id>                           stop it counting, then replay the ladder
   match:backfill-civs                       fill blank civilizations / home cities from the
                                             readings stored for each match's room (fill-only)

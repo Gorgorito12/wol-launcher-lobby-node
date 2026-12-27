@@ -15,6 +15,7 @@
  * <p>Not in `npm test`, which runs the pure unit tests. This one builds a real SQLite file, so it
  * belongs beside the other `scripts/test-*.ts` harnesses.</p>
  */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -397,6 +398,63 @@ async function main(): Promise<void> {
             (stamps.results ?? []).length === 4
             && (stamps.results ?? []).every((s) => s.rating_before !== null && s.rating_after !== null),
         );
+        db.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+
+    // ---- 6b. THE ONE THAT MATTERS: deciding a team match never touches a 1v1 rating --------
+    // The live 1v1 ladder still held matches rated by the engine before October 2026, so a full
+    // replay moved 29 players who had nothing to do with the match (2026-12-26). The command
+    // itself is run here, so that what is pinned is what an operator types.
+    {
+        const { db, dir } = await seed();
+        await addUser(db, 'u-d', 'dani');
+        await db.prepare(`UPDATE player_ratings SET rating = rating + 77 WHERE user_id = 'u-a'`).bind().run();
+        await db.prepare(`UPDATE matches SET elo_factor = NULL WHERE id = 'm1'`).bind().run();
+        await db.prepare(
+            `INSERT INTO ban_refunds (id, banned_user_id, created_at) VALUES ('r1', 'u-a', '2026-08-02 00:00:00')`,
+        ).bind().run();
+        await db.prepare(
+            `INSERT INTO rating_refunds (refund_id, user_id, mode, points, matches, rating_before, rating_after)
+             VALUES ('r1', 'u-b', 'default', 10, 1, 1400, 1410)`,
+        ).bind().run();
+        await addUnreadTeamMatch(db, 't1', ['u-a', 'u-b', 'u-c', 'u-d'], '2026-08-01 10:04:00');
+
+        const solo = async (): Promise<string> => JSON.stringify([
+            (await db.prepare(`SELECT * FROM player_ratings WHERE mode = 'default' ORDER BY user_id`).bind().all()).results,
+            (await db.prepare(`SELECT * FROM matches WHERE id <> 't1' ORDER BY id`).bind().all()).results,
+            (await db.prepare(`SELECT * FROM match_participants WHERE match_id <> 't1' ORDER BY match_id, user_id`).bind().all()).results,
+            (await db.prepare(`SELECT * FROM rating_refunds WHERE mode = 'default'`).bind().all()).results,
+        ]);
+        const run = (...extra: string[]): string => {
+            const r = spawnSync(process.execPath,
+                ['--import', 'tsx', 'scripts/admin.ts', 'match:decide-team', 't1', '--losers', 'caro,dani', ...extra],
+                { env: { ...process.env, DB_PATH: join(dir, 'lobby.db') }, encoding: 'utf8' });
+            return r.stdout + r.stderr;
+        };
+        const before = await solo();
+        const all = await stateOf(db);
+
+        const dry = run();
+        check('the dry run says no 1v1 rating moved',
+            /1v1 ladder:\s+\(no rating moved\)/.test(dry) && dry.includes('Nothing was written'), dry);
+        check('the dry run writes nothing', all === await stateOf(db));
+
+        const applied = run('--apply');
+        check('applying leaves every 1v1 row exactly as it was', before === await solo(), applied);
+        const team = await readRatings(db, 'team');
+        check('and the four players are on the team ladder',
+            team.size === 4 && team.get('u-b')!.rating > DEFAULT_RATING
+            && Math.abs(team.get('u-c')!.rating - DEFAULT_RATING) < 0.05   // lost, then refunded
+            && [...team.values()].every((r) => r.games_played === 1),
+            applied);
+        const teamRefund = await db.prepare(
+            `SELECT 1 AS n FROM rating_refunds WHERE mode = 'team' AND refund_id = 'r1'`,
+        ).bind().first<{ n: number }>();
+        check('a refund still pays its team half (both losers fell to the banned player)', teamRefund?.n === 1, applied);
+
+        await recomputeLadder(db);
+        check('a full replay is still the one that moves the 1v1s', before !== await solo());
         db.close();
         rmSync(dir, { recursive: true, force: true });
     }

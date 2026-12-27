@@ -13,8 +13,9 @@
  * first. The engine's inputs are all stored rows (src/elo/ladder.ts, rateStoredMatch), so the same
  * history always rebuilds the same ladder, decay, anti-farm and refunds included.</p>
  *
- * <p><b>There are no seasons any more, so a replay always rebuilds everything.</b> The old
- * `fromSeason` option is accepted and ignored, so a caller written for it still compiles.</p>
+ * <p><b>There are no seasons any more, so a replay rebuilds a ladder from its first match.</b> The
+ * old `fromSeason` option is accepted and ignored, so a caller written for it still compiles.
+ * `mode` limits it to one of the two ladders, which share no rating.</p>
  *
  * <p>It runs in ONE transaction (`Db.transaction`), so another process — the server, while an
  * operator applies a correction from the CLI — never reads a half-built ladder.</p>
@@ -22,6 +23,7 @@
  * <p><b>Inside the server it runs under {@link withLadderLock}.</b></p>
  */
 import { applyRefund, rateStoredMatch } from './ladder';
+import type { RatingMode } from './glicko2';
 import type { Db } from '../db';
 
 let ladderChain: Promise<unknown> = Promise.resolve();
@@ -46,6 +48,11 @@ export function withLadderLock<T>(fn: () => Promise<T>): Promise<T> {
 export interface ReplayOptions {
     /** Ignored: there are no seasons. Kept so older callers compile. */
     fromSeason?: number;
+    /**
+     * Rebuild only this ladder and leave the other exactly as stored. A correction to a team
+     * match cannot move a 1v1 rating, so it has no reason to rewrite one.
+     */
+    mode?: RatingMode;
 }
 
 export interface ReplayResult {
@@ -59,7 +66,8 @@ export interface ReplayResult {
 interface TimelineMatch { kind: 'match'; id: string; created_at: string; mode: 'default' | 'team' }
 interface TimelineRefund { kind: 'refund'; id: string; created_at: string }
 
-export async function recomputeLadder(db: Db, _opts: ReplayOptions = {}): Promise<ReplayResult> {
+export async function recomputeLadder(db: Db, opts: ReplayOptions = {}): Promise<ReplayResult> {
+    const only = opts.mode ?? null;
     return db.transaction(async () => {
         // rating_mode NULL is a row written before migration 0010, all of which were 1v1. Fetched
         // BEFORE the stamps are cleared: the `rated IS NULL` branch recognises pre-0006 rows by
@@ -82,7 +90,7 @@ export async function recomputeLadder(db: Db, _opts: ReplayOptions = {}): Promis
             ...(rated.results ?? []).map((m): TimelineMatch => ({
                 kind: 'match', id: m.id, created_at: m.created_at,
                 mode: m.rating_mode === 'team' ? 'team' : 'default',
-            })),
+            })).filter((m) => only === null || m.mode === only),
             ...(refunds.results ?? []).map((r): TimelineRefund => ({
                 kind: 'refund', id: r.id, created_at: r.created_at,
             })),
@@ -93,15 +101,17 @@ export async function recomputeLadder(db: Db, _opts: ReplayOptions = {}): Promis
             return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
         });
 
-        await db.prepare(`DELETE FROM player_ratings`).bind().run();
+        await db.prepare(`DELETE FROM player_ratings WHERE ? IS NULL OR mode = ?`).bind(only, only).run();
         await db.prepare(
-            `UPDATE match_participants SET rating_before = NULL, rating_after = NULL, win_expected = NULL, rd_before = NULL`,
-        ).bind().run();
+            `UPDATE match_participants SET rating_before = NULL, rating_after = NULL, win_expected = NULL, rd_before = NULL
+              WHERE ? IS NULL OR match_id IN (SELECT id FROM matches WHERE COALESCE(rating_mode, 'default') = ?)`,
+        ).bind(only, only).run();
         // Clearing elo_factor is what makes the anti-farm lookup see ONLY matches already
         // replayed: it asks for `elo_factor IS NOT NULL`.
         await db.prepare(
-            `UPDATE matches SET elo_factor = NULL, farm_streak = NULL, farm_winner_key = NULL`,
-        ).bind().run();
+            `UPDATE matches SET elo_factor = NULL, farm_streak = NULL, farm_winner_key = NULL
+              WHERE ? IS NULL OR COALESCE(rating_mode, 'default') = ?`,
+        ).bind(only, only).run();
 
         const touched = new Set<string>();
         const refundRows = new Set<string>();
@@ -117,7 +127,7 @@ export async function recomputeLadder(db: Db, _opts: ReplayOptions = {}): Promis
                     // marked rated). Skipping it is what the old replay did with < 2 players.
                 }
             } else {
-                for (const a of await applyRefund(db, item.id)) {
+                for (const a of await applyRefund(db, item.id, only)) {
                     refundRows.add(`${item.id}\u0000${a.userId}\u0000${a.mode}`);
                 }
             }
@@ -129,7 +139,8 @@ export async function recomputeLadder(db: Db, _opts: ReplayOptions = {}): Promis
             `SELECT refund_id, user_id, mode FROM rating_refunds`,
         ).bind().all<{ refund_id: string; user_id: string; mode: string }>();
         const stale = (existing.results ?? [])
-            .filter((r) => !refundRows.has(`${r.refund_id}\u0000${r.user_id}\u0000${r.mode}`));
+            .filter((r) => (only === null || r.mode === only)
+                && !refundRows.has(`${r.refund_id}\u0000${r.user_id}\u0000${r.mode}`));
         if (stale.length) {
             await db.batch(stale.map((r) => db.prepare(
                 `DELETE FROM rating_refunds WHERE refund_id = ? AND user_id = ? AND mode = ?`,

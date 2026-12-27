@@ -745,7 +745,7 @@ match:show <id>                           participants, verdict, confirmations, 
 match:decide <id> --winner <player>       settle a stuck match, then replay the ladder
 match:decide-team <id> --losers <a,b[,c]>
                                           rate a stored 2v2/3v3 from its recordings by
-                                          naming the losing side, then replay both ladders
+                                          naming the losing side, then replay the team ladder
 match:void <id>                           stop it counting, then replay the ladder
 elo:recompute                             rebuild every rating from the history under the
                                           current rules; run it alone to self-check
@@ -786,7 +786,13 @@ A rating update has no inverse and nothing snapshots a player's prior rating, so
 match" cannot be subtracted. `match:decide`, `match:decide-team` and `match:void` instead
 change the row and **replay the ladder** (both of them, 1v1 and team) from the whole match
 history, in report order, with every ban refund in its place on the timeline. The result is the
-ladder as though the match had always read the way it now reads.
+ladder as though the match had always read the way it now reads. `match:decide-team` replays the
+team ladder only, since a team match cannot move a 1v1 rating.
+
+**Known on 2026-12-26: the live 1v1 ladder is NOT faithful.** The one-time `elo:recompute --apply`
+of the continuous ladder was never run, so 99 1v1s stored up to 2026-10-02 still count as the old
+engine rated them (`rated = 1 AND elo_factor IS NULL`). Any full replay moves about 29 players at
+once, and the server does one by itself when it voids a crashed 1v1 or reverts a founded one.
 
 That also repairs a corruption nothing else detects: if anything throws after rating
 inside the late-reading path, the rollback there restores the match and participant rows but
@@ -814,9 +820,9 @@ and whose result you have **read out of the recordings yourself**. Name the losi
 everyone else in the match is the winning side. It refuses, and writes nothing, unless the
 match has 4 or 6 players and the losers are exactly half of them, all different and all in the
 match. Otherwise it writes the sides and results, marks the match rated on the team ladder
-(`rating_mode = 'team'`, `decided_by = 'operator'`) and replays both ladders. **Dry-run it
-first**: the dry run prints the real movement, and the 1v1 ladder should read
-`(no rating moved)`. Like `match:decide`, it moves ratings only; a tournament bracket waiting
+(`rating_mode = 'team'`, `decided_by = 'operator'`) and replays the team ladder. **Dry-run it
+first**: the dry run prints the real movement, and the 1v1 ladder must read
+`(no rating moved)`; anything else is a build from before 2026-12-26, which replayed both. Like `match:decide`, it moves ratings only; a tournament bracket waiting
 on that match does not advance.
 
 ```bash

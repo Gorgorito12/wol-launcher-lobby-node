@@ -327,9 +327,12 @@ export const REFUND_LOSSES_SQL =
 /**
  * Apply one refund event: add each recipient's lost points back to his rating (nothing else
  * moves: not his deviation, not his match count) and record it in `rating_refunds`, keeping
- * `seen_at`. Returns what was given. A revoked or missing refund gives nothing.
+ * `seen_at`. Returns what was given. A revoked or missing refund gives nothing. `only` limits it to
+ * one ladder, for a replay of that ladder alone.
  */
-export async function applyRefund(db: Db, refundId: string): Promise<AppliedRefund[]> {
+export async function applyRefund(
+    db: Db, refundId: string, only: RatingMode | null = null,
+): Promise<AppliedRefund[]> {
     const ref = await db.prepare(
         `SELECT id, banned_user_id, created_at, since FROM ban_refunds
           WHERE id = ? AND revoked_at IS NULL`,
@@ -348,7 +351,7 @@ export async function applyRefund(db: Db, refundId: string): Promise<AppliedRefu
     const rows = await db.prepare(REFUND_LOSSES_SQL).bind(
         ref.banned_user_id, ref.created_at, ref.since, ref.since, prevT, prevT,
     ).all<RefundLossRow>();
-    const totals = refundTotals(rows.results ?? []);
+    const totals = refundTotals(rows.results ?? []).filter((t) => only === null || t.mode === only);
 
     const applied: AppliedRefund[] = [];
     const writes = [];
