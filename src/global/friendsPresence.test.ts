@@ -212,3 +212,38 @@ test('without the mention: a copy, and no empty list left behind', () => {
     assert.deepEqual(line.mentions, ['a']);
     assert.equal(withoutMention(line, 'b'), line);
 });
+
+test('answering somebody quotes what he said and rings for him as a mention does', async () => {
+    const { db, room, ctx } = world();
+    const ana = await connect(room, ctx, 'ana');
+    const beto = await connect(room, ctx, 'beto');
+    assert.equal(ana.last('global_state')!.chat_reply, true);
+    await frame(ana, { type: 'chat', body: 'alguien para un 1v1?' });
+    const said = ana.last('chat')!.line.id;
+
+    // Whatever else the frame claims, the words are the ones that were said.
+    await frame(beto, { type: 'chat', body: 'voy', reply_to: said, reply: { login: 'ana', body: 'mentira' } });
+    const line = ana.last('chat')!.line;
+    assert.deepEqual(line.reply, { id: said, userId: 'ana', login: 'ana', body: 'alguien para un 1v1?' });
+    assert.deepEqual(line.mentions, ['ana']);
+    const again = await connect(room, ctx, 'ana');
+    assert.deepEqual(again.last('global_state')!.history.at(-1).reply, line.reply);
+
+    // Named as well: once. To oneself: a quote, and nobody to tell.
+    await frame(beto, { type: 'chat', body: '@ana voy', mentions: ['ana'], reply_to: said });
+    assert.deepEqual(beto.last('chat')!.line.mentions, ['ana']);
+    await frame(again, { type: 'chat', body: 'sigo aqui', reply_to: said });
+    assert.equal(again.last('chat')!.line.reply.id, said);
+    assert.equal(again.last('chat')!.line.mentions, undefined);
+
+    // No longer in the chat: said all the same.
+    await frame(beto, { type: 'chat', body: 'tarde', reply_to: 'gone' });
+    assert.equal(again.last('chat')!.line.body, 'tarde');
+    assert.equal(again.last('chat')!.line.reply, undefined);
+
+    // Somebody who blocked the author is not told, and the author cannot see it.
+    await messages.block(db, 'ana', 'beto', Date.now());
+    await frame(beto, { type: 'chat', body: 'eh', reply_to: said });
+    assert.equal(again.last('chat')!.line.mentions, undefined);
+    assert.deepEqual(beto.last('chat')!.line.mentions, ['ana']);
+});

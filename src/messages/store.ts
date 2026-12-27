@@ -10,6 +10,7 @@
  */
 import type { Db } from '../db';
 import { areFriends, dropBetween } from '../friends/store';
+import { quoted } from '../global/reply';
 
 export const KEEP_DAYS = 30;
 export const MAX_BODY = 500;
@@ -37,6 +38,14 @@ export interface MessageRow {
     to_id: string;
     body: string;
     created_at: number;
+    /** The message it answers, while that one is kept. */
+    reply?: MessageReply;
+}
+
+export interface MessageReply {
+    id: number;
+    from_id: string;
+    body: string;
 }
 
 export interface Conversation extends Person {
@@ -112,12 +121,20 @@ export async function refusalFor(db: Db, from: string, to: string, now: number):
 }
 
 export async function insertMessage(
-    db: Db, from: string, to: string, body: string, now: number,
+    db: Db, from: string, to: string, body: string, now: number, replyTo: number | null = null,
 ): Promise<MessageRow> {
+    // Only a message of these two: an id of somebody else's conversation would read it out.
+    const said = replyTo === null ? undefined : await db.prepare(
+        `SELECT id, from_id, body FROM direct_messages
+          WHERE id = ? AND created_at > ? AND ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))`,
+    ).bind(replyTo, cutoff(now), from, to, to, from).first<MessageReply>();
     const r = await db.prepare(
-        `INSERT INTO direct_messages (from_id, to_id, body, created_at) VALUES (?, ?, ?, ?)`,
-    ).bind(from, to, body, now).run();
-    return { id: Number(r.lastInsertRowid), from_id: from, to_id: to, body, created_at: now };
+        `INSERT INTO direct_messages (from_id, to_id, body, created_at, reply_to) VALUES (?, ?, ?, ?, ?)`,
+    ).bind(from, to, body, now, said?.id ?? null).run();
+    return {
+        id: Number(r.lastInsertRowid), from_id: from, to_id: to, body, created_at: now,
+        ...(said ? { reply: { ...said, body: quoted(said.body) } } : {}),
+    };
 }
 
 /** Everybody this player has a conversation with, the latest first. */
@@ -144,13 +161,19 @@ export async function page(
     db: Db, me: string, other: string, before: number | null, now: number,
 ): Promise<{ messages: MessageRow[]; more: boolean }> {
     const rows = (await db.prepare(
-        `SELECT id, from_id, to_id, body, created_at FROM direct_messages
-          WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?))
-            AND created_at > ? AND id < ?
-          ORDER BY id DESC LIMIT ${PAGE + 1}`,
-    ).bind(me, other, other, me, cutoff(now), before ?? Number.MAX_SAFE_INTEGER).all<MessageRow>()).results;
+        `SELECT m.id, m.from_id, m.to_id, m.body, m.created_at,
+                r.id AS reply_id, r.from_id AS reply_from, r.body AS reply_body
+           FROM direct_messages m
+           LEFT JOIN direct_messages r ON r.id = m.reply_to AND r.created_at > ?
+          WHERE ((m.from_id = ? AND m.to_id = ?) OR (m.from_id = ? AND m.to_id = ?))
+            AND m.created_at > ? AND m.id < ?
+          ORDER BY m.id DESC LIMIT ${PAGE + 1}`,
+    ).bind(cutoff(now), me, other, other, me, cutoff(now), before ?? Number.MAX_SAFE_INTEGER)
+        .all<MessageRow & { reply_id: number | null; reply_from: string; reply_body: string }>()).results;
     const more = rows.length > PAGE;
-    return { messages: rows.slice(0, PAGE).reverse(), more };
+    const messages = rows.slice(0, PAGE).reverse().map(({ reply_id, reply_from, reply_body, ...m }): MessageRow =>
+        reply_id === null ? m : { ...m, reply: { id: reply_id, from_id: reply_from, body: quoted(reply_body) } });
+    return { messages, more };
 }
 
 /** Marks what `other` wrote to `me`, up to one message, so one that lands meanwhile stays unread. */

@@ -17,6 +17,7 @@ import { recordIpHash } from '../lib/ipHash';
 import { sha256Hex } from '../lib/ids';
 import { sqliteTimestampToMs } from '../lib/time';
 import { noteLobbiesChanged } from '../global/lobbiesChanged';
+import { replyIn, type ChatReply } from '../global/reply';
 import { cleanRoomTitle } from './create';
 import { applyLanAuto, readLanAuto, readLanTeam } from './lanAuto';
 import { awaitsResult, planRoomSettings, type RoomSettings } from './roomSettings';
@@ -263,6 +264,8 @@ interface ChatLine {
     login: string;
     body: string;
     at: number;
+    /** The message it answers; an older launcher ignores it. */
+    reply?: ChatReply;
 }
 
 const CHAT_RING_MAX = 100;
@@ -704,6 +707,8 @@ class LobbyRoom {
             // This server takes the frames of design 162. A launcher that does not see it keeps
             // the controls it had.
             room_edit: true,
+            // And `reply_to` in a chat frame: without this a launcher draws no "Reply".
+            chat_reply: true,
             // The rest of the room's shape, as room_settings_changed names it. The launcher read
             // these from the rooms list before it joined, and now they can change in between:
             // whoever arrives just after the host made the room competitive would otherwise not know.
@@ -1208,6 +1213,8 @@ class LobbyRoom {
             body,
             at: now,
         };
+        const reply = replyIn(this.chatRing, frame.reply_to);
+        if (reply) line.reply = reply;
         this.chatRing.push(line);
         if (this.chatRing.length > CHAT_RING_MAX) this.chatRing.shift();
         this.broadcast({ type: 'chat', line }, null);

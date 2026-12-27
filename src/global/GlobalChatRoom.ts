@@ -14,6 +14,7 @@ import { MatchesChangedBatcher } from './matchesChanged';
 import { forgetLobbyLists, LobbiesChangedBatcher, setLobbiesChangedSink } from './lobbiesChanged';
 import type { Matchmaker, MmTransport } from '../matchmaking/Matchmaker';
 import { validMentions } from './mentions';
+import { replyIn, type ChatReply } from './reply';
 import { inviteFacts, inviteRefused } from '../friends/store';
 import { rememberHostInvite } from '../lobbies/friendsOnly';
 
@@ -37,7 +38,7 @@ import { rememberHostInvite } from '../lobbies/friendsOnly';
  *     500-char cap, reusing the <c>LobbyRoom</c> anti-flood approach.
  *
  * Wire protocol (JSON frames):
- *   client → server : hello {token}, chat {body, mentions?}, invite {target_user_id, lobby_id}, ping
+ *   client → server : hello {token}, chat {body, mentions?, reply_to?}, invite {target_user_id, lobby_id}, ping
  *   server → client, to everybody:
  *                     chat {line}, presence {online, onlineUsers}, lobby_created {lobby},
  *                     matches_changed {matchIds, userIds}, lobbies_changed {}
@@ -89,6 +90,8 @@ interface ChatLine {
     at: number;
     /** Ids the line names with "@"; absent when it names nobody. An older launcher ignores it. */
     mentions?: string[];
+    /** The message it answers. Its author is among `mentions`, which is what rings for him. */
+    reply?: ChatReply;
 }
 
 const IDLE_KICK_AFTER_MS = 90 * 1000;
@@ -707,6 +710,8 @@ export class GlobalChatRoom implements MmTransport {
             history: this.chatRing.map((l) => (blockedAuthors.has(l.userId) ? withoutMention(l, userId) : l)),
             online: this.onlineCount,
             onlineUsers: await this.onlineUsers(),
+            // This server takes `reply_to`: a launcher that does not see it draws no "Reply".
+            chat_reply: true,
         });
         await this.broadcastPresence();
         // A search survives a reconnect: tell him he is still queued, and who else is.
@@ -773,6 +778,13 @@ export class GlobalChatRoom implements MmTransport {
             at: now,
         };
         const mentions = validMentions(frame.mentions, body, (id) => this.loginOf(id));
+        // Answering somebody tells him as naming him does, and an older launcher, which draws no
+        // quote, still marks the line. Below, a block silences both alike.
+        const reply = replyIn(this.chatRing, frame.reply_to);
+        if (reply) {
+            line.reply = reply;
+            if (reply.userId !== attached.userId && !mentions.includes(reply.userId)) mentions.unshift(reply.userId);
+        }
         if (mentions.length > 0) line.mentions = mentions;
 
         // Whoever was mentioned but blocked the author gets the line without his own mention, so

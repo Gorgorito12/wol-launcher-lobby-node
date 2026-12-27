@@ -510,7 +510,10 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
         reply.header('Cache-Control', 'private, no-store');
         const room = ctx.rooms.get(lobbyId);
         return reply.send({
-            chat: (room?.chatRing ?? []).map((l) => ({ id: l.id, user_id: l.userId, login: l.login, body: l.body, at: l.at })),
+            chat: (room?.chatRing ?? []).map((l) => ({
+                id: l.id, user_id: l.userId, login: l.login, body: l.body, at: l.at,
+                ...(l.reply ? { reply: { login: l.reply.login, body: l.reply.body } } : {}),
+            })),
         });
     });
 

@@ -1546,6 +1546,24 @@ the same `dm_refused` as a block.
 - A chat line that mentions somebody who blocked its author reaches him without his own mention,
   now and in the history; everybody else, the author included, sees it unchanged.
 
+## Replies in the chats (migration 0041, 2026-12-26)
+
+"Reply" in the global chat, a room's chat and private messages. Everything is additive: an older
+launcher ignores the quote and sees an ordinary message, and the new launcher draws no "Reply" until
+the server says it takes one. Deploy the server first. The restart applies the migration
+(`[migrate] applied: 0041_message_replies.sql`), which only adds a column, and like every restart it
+empties the open rooms.
+
+- A `chat` frame, global or in a room, takes `reply_to` (the id of a line still in that chat). The
+  line then carries `reply { id, userId, login, body }`, written by the server from the line it kept
+  (one line, 160 characters). An id no longer in the chat quotes nothing and the message still goes.
+- In the global chat the author of the quoted line is added to `mentions`, so he is told as with an
+  `@`, by older launchers too. Blocks silence it the same way.
+- `global_state` and `room_state` say `chat_reply: true`; `GET /messages/:userId` says `can_reply: true`.
+- `POST /messages/:userId` takes `reply_to`, a message of the same two people. Only the id is stored
+  (`direct_messages.reply_to`): the quote is read with the page and goes when that message does.
+- `GET /lobbies/:id/live/chat` adds `reply { login, body }` to a line that answers another.
+
 ## Profile covers, rooms' people and matches by civilization (migration 0039, 2026-12-23)
 
 Everything is additive and nothing has to go first: an older launcher ignores the new fields, and

@@ -709,3 +709,18 @@ test('whether a player\'s game takes him to his team is told to everybody, and t
     assert.equal(members.host.lanTeam, true);
     assert.equal('lanTeam' in members.old, false, 'nobody said, so nobody is told "by hand"');
 });
+
+test('a room chat line can answer another, for everybody in the room and whoever comes later', async () => {
+    const w = await world([{ id: 'ana' }, { id: 'beto', features: OLD }]);
+    await w.say('ana', { type: 'chat', body: 'listos?' });
+    const said = w.ws.beto!.last('chat')!.line.id;
+    await w.say('beto', { type: 'chat', body: 'si', reply_to: said });
+    const quote = { id: said, userId: 'ana', login: 'ana', body: 'listos?' };
+    assert.deepEqual(w.ws.ana!.last('chat')!.line.reply, quote);
+    await w.say('beto', { type: 'chat', body: 'ya', reply_to: 'gone' });
+    assert.equal(w.ws.ana!.last('chat')!.line.body, 'ya');
+    assert.equal(w.ws.ana!.last('chat')!.line.reply, undefined);
+    const caro = await w.join({ id: 'caro' });
+    assert.equal(caro.last('room_state')!.chat_reply, true);
+    assert.deepEqual(caro.last('room_state')!.chat.map((l: Frame) => l.reply), [undefined, quote, undefined]);
+});

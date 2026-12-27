@@ -43,13 +43,14 @@ export function registerMessagesRest(app: FastifyInstance, ctx: AppContext): voi
         const before = Number((req.query as { before?: string } | undefined)?.before);
         const p = await store.page(ctx.db, req.userId!, who.user_id,
             Number.isSafeInteger(before) && before > 0 ? before : null, Date.now());
-        return { user: who, ...p };
+        // `can_reply`: this server takes `reply_to`. Without it a launcher draws no "Reply".
+        return { user: who, ...p, can_reply: true };
     });
 
     app.post('/messages/:userId', { preHandler: write }, async (req) => {
         const me = req.userId!;
         const to = other(req);
-        const raw = (req.body as { body?: unknown } | null)?.body;
+        const { body: raw, reply_to: answers } = (req.body ?? {}) as { body?: unknown; reply_to?: unknown };
         const body = typeof raw === 'string' ? raw.trim() : '';
         if (!body) throw Errors.BadRequest('body required');
         if (body.length > store.MAX_BODY) throw Errors.BadRequest(`Max ${store.MAX_BODY} chars per message`);
@@ -65,7 +66,8 @@ export function registerMessagesRest(app: FastifyInstance, ctx: AppContext): voi
             throw new HttpError(status, `dm_${refusal}`, message);
         }
 
-        const message = await store.insertMessage(ctx.db, me, to, body, now);
+        const message = await store.insertMessage(ctx.db, me, to, body, now,
+            Number.isSafeInteger(answers) ? answers as number : null);
         const from = await store.person(ctx.db, me);
         ctx.globalChat.sendToFeature(to, MESSAGES_FEATURE, { type: 'direct_message', message, from });
         return { message };

@@ -184,3 +184,40 @@ test('sending stores it, rings the other launcher only, and answers why not', as
     assert.equal(sent.length, 1);
     await app.close();
 });
+
+test('a message answers another of the same two, for as long as that one is kept', async () => {
+    const db = freshDb();
+    const old = await store.insertMessage(db, 'beto', 'ana', 'jugamos?', NOW - 29 * DAY);
+    const other = await store.insertMessage(db, 'beto', 'caro', 'secreto', NOW - 1000);
+    const quote = { id: old.id, from_id: 'beto', body: 'jugamos?' };
+
+    assert.deepEqual((await store.insertMessage(db, 'ana', 'beto', 'si', NOW - 900, old.id)).reply, quote);
+    // Somebody else's conversation, and an id that never was.
+    assert.equal((await store.insertMessage(db, 'ana', 'beto', 'a ver', NOW - 800, other.id)).reply, undefined);
+    assert.equal((await store.insertMessage(db, 'ana', 'beto', 'nada', NOW - 700, 9999)).reply, undefined);
+
+    const read = async (now: number) => (await store.page(db, 'beto', 'ana', null, now)).messages.filter((m) => m.from_id === 'ana');
+    assert.deepEqual((await read(NOW)).map((m) => m.reply), [quote, undefined, undefined]);
+    assert.equal('reply_id' in (await read(NOW))[0]!, false);
+    // Two days on the first is past its 30: the quote goes with it, purged or not, and the answer stays.
+    const later = NOW + 2 * DAY;
+    assert.deepEqual((await read(later)).map((m) => [m.body, m.reply]), [['si', undefined], ['a ver', undefined], ['nada', undefined]]);
+    assert.equal(await store.purge(db, later), 1);
+    assert.equal((await read(later)).length, 3);
+});
+
+test('the routes take reply_to, say so, and ignore one that is not a number', async () => {
+    const db = freshDb();
+    const sent: { to: string; feature: string; frame: Record<string, any> }[] = [];
+    const app = appOf(db, sent);
+    const post = (url: string, me: string, payload: object) => app.inject({ method: 'POST', url, headers: { 'x-me': me }, payload });
+    const id = (await post('/messages/beto', 'ana', { body: 'hola' })).json().message.id;
+    const answer = await post('/messages/ana', 'beto', { body: 'que tal', reply_to: id });
+    assert.deepEqual(answer.json().message.reply, { id, from_id: 'ana', body: 'hola' });
+    assert.deepEqual(sent.at(-1)!.frame.message.reply, answer.json().message.reply);
+    assert.equal((await post('/messages/ana', 'beto', { body: 'x', reply_to: `${id}` })).json().message.reply, undefined);
+    const page = await app.inject({ method: 'GET', url: '/messages/ana', headers: { 'x-me': 'beto' } });
+    assert.equal(page.json().can_reply, true);
+    assert.equal(page.json().messages[1].reply.id, id);
+    await app.close();
+});
