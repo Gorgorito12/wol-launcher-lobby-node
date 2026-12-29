@@ -9,7 +9,7 @@ import {
 
 const NONE: BrowseFilters = {
     limit: 30, cursor: null, q: null, replayOnly: false, mod: null,
-    sort: 'newest', days: null, kind: null, decided: false, civ: null,
+    sort: 'newest', days: null, kind: null, decided: false, civ: null, map: null,
 };
 
 test('a cursor survives the round trip', () => {

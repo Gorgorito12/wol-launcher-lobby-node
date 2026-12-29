@@ -488,7 +488,7 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
         if (access.private) reply.header('Cache-Control', 'private, no-store');
         const cached = memoGet(lobbyId, now);
         if (cached) return reply.send(cached);
-        const body = await buildLive(ctx.db, row);
+        const body = await buildLive(ctx.db, row, ctx.rooms.get(lobbyId)?.liveFacts() ?? null, now);
         memoPut(lobbyId, body, now);
         return reply.send(body);
     });

@@ -2533,6 +2533,7 @@ export function registerMatchesRest(app: FastifyInstance, ctx: AppContext): void
                     m.tournament_match_id,
                     ${TOURNAMENT_REF_COLUMNS},
                     ${PLAYED_COMPETITIVE_SQL} AS competitive,
+                    l.game_rules AS game_rules,
                     mp.team, mp.civ, mp.score, mp.result,
                     mp.rating_before, mp.rating_after,
                     (SELECT COUNT(*) FROM match_participants WHERE match_id = m.id) AS player_count

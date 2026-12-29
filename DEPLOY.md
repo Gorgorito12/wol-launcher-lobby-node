@@ -1636,3 +1636,36 @@ it again posts nothing new.
 **The dll.** `set_lan_auto { auto, team }` also says whether the player's game puts him on his team
 by itself. It is relayed as `lan_team` in `member_lan_auto` and `lanTeam` in `room_state`, and is
 absent, never `false`, from whoever did not say.
+
+## Chat badges, the match under way and matches by map (designs 164 and 168, 2026-12-28)
+
+Code only: no migration, no new dependency, no setting. Every field below is an addition, so the
+launchers players have keep working. Deploy the server first: the new launcher works against the
+old one, without these parts.
+
+**The badge of whoever wrote and left** (`src/global/GlobalChatRoom.ts`)
+- `global_state` adds `authors`: one entry per author of `history` who is not in `onlineUsers`,
+  with the same fields except `status` and `lobbyId`. It never says that somebody is connected. It
+  is absent when the ratings could not be read, and `[]` when nobody is missing.
+- A `chat` frame adds `author`, in that shape, only when its writer appears offline.
+
+**`GET /lobbies/:id/live`, while a match is under way** (`src/lobbies/live.ts`). Each is left out
+when it is not known, and none depends on who asks:
+- `odds`: the chance each side had when the host pressed Start, in the shape of `room_odds`,
+  `hidden_reason` included. Competitive rooms only. The deviation it is worked out from is never sent.
+- `head_to_head { a, b, a_wins, b_wins }`: rated 1v1s between the two, in a competitive 1v1.
+- `usual_seconds`: the median length of the last 90 days for that mod and number of players, from
+  20 matches up. Matches under 5 minutes, without a winner or decided by a forfeit or an operator
+  are not counted. Kept an hour in memory.
+- `left`: who has closed his game. From the room's memory (`LobbyRoom.underWay`), never from
+  `lobby_game_exits`, which keeps the first exit of each room only. Gone after a restart.
+
+**Matches**
+- `GET /matches` takes `map`, the readable name (`ESOC Florida` finds `ESOC_Florida`, in any case),
+  and names it in `filters`.
+- Each tie of `GET /tournaments/:id` carries `match_id`, the stored match that decided it, or null.
+- Each tournament of `GET /tournaments` carries `winner_name`, or null while nobody has won it.
+- Each row of `GET /matches/history/:id` carries `game_rules`, what the room was opened with, or
+  null when the room is gone. "Rematch" in Friends opens the same room with it.
+
+Check after deploying: `curl https://<server>/matches?map=ESOC%20Florida` names `map` in `filters`.

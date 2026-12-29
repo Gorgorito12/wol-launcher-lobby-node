@@ -25,9 +25,10 @@ import { SwapBoard, SWAP_TTL_MS, type SwapRequest } from './swapRequests';
 import {
     parseTeam, resolveTeamEdit, roomOdds, shuffleTeams, startRefusal, swapRefusal, teamActionRefusal,
     teamsAtStart, teamsEnforcedFor, teamsFit, validateTeamChange,
-    type RoomOdds, type TeamChangeError, type TeamMap, type TeamNo,
+    type OddsPlayer, type RoomOdds, type TeamChangeError, type TeamMap, type TeamNo,
 } from './roomTeams';
 import { entrantSidesForMatch } from '../tournaments/store';
+import { clearLiveMemo, type LiveRoomFacts } from './live';
 import type { AppContext } from '../context';
 
 /**
@@ -81,6 +82,9 @@ export const MEMBER_HELLO_SQL =
      FROM lobby_members lm
      JOIN users u ON u.id = lm.user_id
      WHERE lm.lobby_id = ? AND lm.user_id = ? LIMIT 1`;
+
+/** How much longer than this match a launcher's own count may be before it is another match's. */
+const LATE_EXIT_SLACK_SECONDS = 15;
 
 export const GAME_EXIT_INSERT_SQL =
     `INSERT OR IGNORE INTO lobby_game_exits (lobby_id, user_id, client_seconds)
@@ -361,6 +365,13 @@ class LobbyRoom {
     /** What each player was told at Start (`final`), sent again to a socket that reconnects
      * mid-match instead of a figure recomputed with the clock moved on. */
     private stakeAtStart: Map<string, RoomStake> | null = null;
+    /**
+     * The match under way, for whoever watches it from outside (src/lobbies/live.ts): who played
+     * it with the figures the room was showing, and who has closed his game since. Frozen at
+     * Start, because a player who leaves the room leaves its list too and the chance it showed
+     * must not move with him. In memory only: a restart loses it and the answer goes without.
+     */
+    private underWay: { playingSeats: number; players: OddsPlayer[]; left: Set<string> } | null = null;
 
     constructor(lobbyId: string, hostUserId: string) {
         this.lobbyId = lobbyId;
@@ -808,6 +819,11 @@ class LobbyRoom {
     /** The win probability the room shows (src/lobbies/roomTeams.ts). */
     private currentOdds(): RoomOdds {
         return roomOdds(this.info?.playingSeats ?? 0, this.playersInRoom());
+    }
+
+    /** What somebody outside the room may be told about the match under way, or null. */
+    liveFacts(): LiveRoomFacts | null {
+        return this.underWay && { ...this.underWay, left: [...this.underWay.left] };
     }
 
     /** Everyone hears the odds again; called whenever a player arrives, leaves or moves. */
@@ -1427,6 +1443,8 @@ class LobbyRoom {
         // show (src/elo/stake.ts). Never blocks Start: refreshStakes cannot throw.
         await this.refreshStakes(ctx, { final: true });
         this.startedAtMs = Date.now();
+        this.underWay = { playingSeats, players, left: new Set() };
+        clearLiveMemo();
         const startsAtMs = this.startedAtMs + LobbyRoom.COUNTDOWN_MS;
         this.cancelSwaps(null);
         this.broadcast({
@@ -1465,6 +1483,7 @@ class LobbyRoom {
         }
         this.startedAtMs = null;
         this.stakeAtStart = null;
+        this.underWay = null;
         void this.refreshStakes(ctx);
         // `started_at` is KEPT — see migration 0021. Every later question about the match
         // (a walkout's verdict, a guest's late `game_exited`) needs it; `ended_at` is what
@@ -1501,6 +1520,7 @@ class LobbyRoom {
         if (this.startedAtMs == null) return;   // no match running — nothing to reset
         this.startedAtMs = null;
         this.stakeAtStart = null;
+        this.underWay = null;
         void this.refreshStakes(ctx);
         // `started_at` is KEPT — see migration 0021 and handleCancelGame.
         await ctx.db.prepare(
@@ -1548,6 +1568,7 @@ class LobbyRoom {
             typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 86_400
                 ? Math.round(raw)
                 : null;
+        this.noteLeft(attached.userId, clientSeconds);
 
         try {
             await ctx.db.prepare(GAME_EXIT_INSERT_SQL)
@@ -1563,6 +1584,21 @@ class LobbyRoom {
         // finishing, and the moment to find out whether anyone else's connection quietly died
         // during it. See probeLiveness.
         this.probeLiveness();
+    }
+
+    /**
+     * This player closed his game: whoever watches the match from outside sees him gone. Kept here
+     * and never read from `lobby_game_exits`, whose first row per room and player is the only one,
+     * so a second match in the same room would show the first one's. A frame older than this match
+     * is the previous one's, arriving after the host pressed Start again.
+     */
+    private noteLeft(userId: string, clientSeconds: number | null): void {
+        if (!this.underWay || this.startedAtMs === null) return;
+        if (!this.underWay.players.some((p) => p.id === userId)) return;
+        const running = (Date.now() - this.startedAtMs) / 1000;
+        if (clientSeconds !== null && clientSeconds > running + LATE_EXIT_SLACK_SECONDS) return;
+        this.underWay.left.add(userId);
+        clearLiveMemo();
     }
 
     /**

@@ -31,7 +31,7 @@ export const BROWSE_DAYS = [1, 7, 30] as const;
  * page so a launcher can tell this server from an older one: an older one would IGNORE the
  * parameters and hand back the whole list while the launcher claimed to be filtering it.
  */
-export const BROWSE_FILTERS = ['sort', 'days', 'kind', 'decided', 'civ'] as const;
+export const BROWSE_FILTERS = ['sort', 'days', 'kind', 'decided', 'civ', 'map'] as const;
 
 export type BrowseSort = 'newest' | 'oldest';
 export type BrowseKind = 'competitive' | 'casual';
@@ -62,6 +62,8 @@ export interface BrowseFilters {
     decided: boolean;
     /** Only matches where somebody played this civilization, by the name the recording gave it. */
     civ: string | null;
+    /** Only matches on this map, by its readable name (the launcher's `PrettyMap`). */
+    map: string | null;
 }
 
 // `datetime('now')` text, which is what every row carries; the ISO spelling is tolerated so a
@@ -130,7 +132,9 @@ export function parseBrowseQuery(query: unknown): BrowseFilters {
     const decided = q.decided === '1' || q.decided === 'true';
     const civ = typeof q.civ === 'string' && q.civ.trim() ? q.civ.trim().slice(0, 64) : null;
 
-    return { limit, cursor, q: search, replayOnly, mod, sort, days, kind, decided, civ };
+    const map = typeof q.map === 'string' && q.map.trim() ? q.map.trim().slice(0, 64) : null;
+
+    return { limit, cursor, q: search, replayOnly, mod, sort, days, kind, decided, civ, map };
 }
 
 /**
@@ -166,6 +170,12 @@ export function browseWhere(f: BrowseFilters, withCursor: boolean): { sql: strin
         clauses.push(`EXISTS (SELECT 1 FROM match_participants c
                                WHERE c.match_id = m.id AND c.civ = ?)`);
         params.push(f.civ);
+    }
+    if (f.map) {
+        // The game writes ESOC_Florida and the launcher shows, and asks for, "ESOC Florida". Both
+        // sides are read the same way, so a name that comes with its underscores also matches.
+        clauses.push(`TRIM(REPLACE(m.map_name, '_', ' ')) = REPLACE(?, '_', ' ') COLLATE NOCASE`);
+        params.push(f.map);
     }
     if (f.q) {
         const like = likePattern(f.q);

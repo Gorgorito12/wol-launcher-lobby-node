@@ -10,7 +10,7 @@ import { Db } from '../db';
 import type { AppContext } from '../context';
 import { resetRatingPrivacyForTests, setRatingPrivate } from '../elo/ratingPrivacy';
 import { closeTournament, finalRatingsOf } from './finish';
-import { getTournament, insertTournament } from './store';
+import { getTournament, insertTournament, listTournaments } from './store';
 
 async function setup(format: '1v1' | '2v2' = '1v1') {
     resetRatingPrivacyForTests();
@@ -52,6 +52,13 @@ test('THE ONE THAT MATTERS: the badge stays the one of that day, whatever happen
     const kept = (await s.read())!;
     assert.deepEqual(kept.get('ana'), { rank: 1, rating: 1700 });
     assert.deepEqual(kept.get('beto'), { rank: 2, rating: 1500 });
+});
+
+test('the list names the winner once there is one', async () => {
+    const s = await setup();
+    assert.equal((await listTournaments(s.db, 5))[0]!.winner_name, null, 'nobody has won it yet');
+    await closeTournament(s.ctx, 't', 'e-ana');
+    assert.equal((await listTournaments(s.db, 5))[0]!.winner_name, 'ana');
 });
 
 test('whoever was being placed or hides his rating is not written down', async () => {

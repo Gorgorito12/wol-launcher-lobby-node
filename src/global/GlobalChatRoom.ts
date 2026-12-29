@@ -94,6 +94,28 @@ interface ChatLine {
     reply?: ChatReply;
 }
 
+/** Who somebody is, as the players panel draws him: the part of a presence entry that says
+ *  nothing about whether he is connected. */
+interface PlayerIdentity {
+    userId: string;
+    login: string;
+    avatarUrl: string | null;
+}
+
+interface DescribedPlayer extends PlayerIdentity {
+    rating: number | null; rd: number | null; ladderRank?: number;
+    ratingTeam: number | null; rdTeam: number | null; ladderRankTeam?: number;
+    badgeMode?: string;
+    gamesPlayed?: number; gamesPlayedTeam?: number;
+    inPlacement?: boolean; inPlacementTeam?: boolean;
+}
+
+/** One entry of `onlineUsers`: the same player, and where he is. */
+interface OnlinePlayer extends DescribedPlayer {
+    status: string;
+    lobbyId?: string;
+}
+
 const IDLE_KICK_AFTER_MS = 90 * 1000;
 const MAX_CHAT_LEN = 500;
 
@@ -705,11 +727,15 @@ export class GlobalChatRoom implements MmTransport {
         // Hand the joiner the recent history + current presence in one
         // frame, then tell everyone the count ticked up. A line by somebody he blocked does not
         // mention him here either, as it did not when it was said (handleChat).
+        const { onlineUsers, authors } = await this.playersAndAuthors();
         this.send(ws, {
             type: 'global_state',
             history: this.chatRing.map((l) => (blockedAuthors.has(l.userId) ? withoutMention(l, userId) : l)),
             online: this.onlineCount,
-            onlineUsers: await this.onlineUsers(),
+            onlineUsers,
+            // Whoever wrote and left: his badge, which the launcher used to find in the list above
+            // and only there. Absent when it could not be read; an older launcher ignores it.
+            ...(authors ? { authors } : {}),
             // This server takes `reply_to`: a launcher that does not see it draws no "Reply".
             chat_reply: true,
         });
@@ -804,10 +830,19 @@ export class GlobalChatRoom implements MmTransport {
             }
         }
 
+        // Somebody appearing offline is in nobody's list, so the line itself says what badge he
+        // wears. Never with a room or a status: writing shows he is here, and no more than that.
+        let author: { author?: DescribedPlayer } = {};
+        if (attached.appearOffline) {
+            const about = await this.describe([attached]);
+            if (about.known && about.players[0]) author = { author: about.players[0] };
+            for (const [id, frame] of quiet) quiet.set(id, { ...frame, ...author });
+        }
+
         this.chatRing.push(line);
         const max = ctx.config.globalChatHistory;
         while (this.chatRing.length > max) this.chatRing.shift();
-        this.broadcast({ type: 'chat', line }, null, quiet);
+        this.broadcast({ type: 'chat', line, ...author }, null, quiet);
     }
 
     /** Ids of the players `userId` blocked: their lines never mention him (handleHello). */
@@ -892,22 +927,49 @@ export class GlobalChatRoom implements MmTransport {
      * Sent ALONGSIDE the `online` count so old clients that read only the count
      * still work; an old client also just ignores the `status` field.
      */
-    private async onlineUsers():
-        Promise<{
-            userId: string; login: string; avatarUrl: string | null;
-            status: string; rating: number | null; rd: number | null; ladderRank?: number;
-            ratingTeam: number | null; rdTeam: number | null; ladderRankTeam?: number;
-            badgeMode?: string; lobbyId?: string;
-        }[]> {
+    private async onlineUsers(): Promise<OnlinePlayer[]> {
+        const shown = this.visible();
+        return this.placed(shown, (await this.describe(shown)).players);
+    }
+
+    /**
+     * What a joiner is handed: the same list, plus who wrote the chat's history and is not in it.
+     * ONE read for both, so a busy chat costs no query per author.
+     */
+    private async playersAndAuthors(): Promise<{ onlineUsers: OnlinePlayer[]; authors?: DescribedPlayer[] }> {
+        const shown = this.visible();
+        const absent = await this.absentAuthors(new Set(shown.map((a) => a.userId)));
+        const about = await this.describe([...shown, ...absent]);
+        return {
+            onlineUsers: await this.placed(shown, about.players.slice(0, shown.length)),
+            // Present and empty is an answer ("nobody is missing"); a failed read is not one.
+            ...(about.known ? { authors: about.players.slice(shown.length) } : {}),
+        };
+    }
+
+    /** Each author of the history who is not in the list, once, by the name he has now. */
+    private async absentAuthors(listed: ReadonlySet<string>): Promise<PlayerIdentity[]> {
+        const ids = [...new Set(this.chatRing.map((l) => l.userId))].filter((id) => !listed.has(id));
+        if (!this.ctx || ids.length === 0) return [];
+        try {
+            const marks = ids.map(() => '?').join(', ');
+            const rows = await this.ctx.db.prepare(
+                `SELECT id, discord_username, avatar_url FROM users WHERE id IN (${marks})`,
+            ).bind(...ids).all<{ id: string; discord_username: string; avatar_url: string | null }>();
+            return (rows.results ?? []).map((r) => ({ userId: r.id, login: r.discord_username, avatarUrl: r.avatar_url }));
+        } catch {
+            return [];
+        }
+    }
+
+    /** The described players with their status and room added, in the order they came. */
+    private async placed(shown: readonly AttachedSocket[], players: DescribedPlayer[]): Promise<OnlinePlayer[]> {
+        if (shown.length === 0) return [];
         const statusByUser = new Map<string, string>();
         // The room each player is in, so a friend can follow him there. Never a tournament
         // room's: a private tournament's room is nobody else's business, and no tournament room
         // lets a stranger in anyway.
         const lobbyByUser = new Map<string, string>();
-        const ratingByUser = new Map<string, number>();
-        // Whom the list shows. Somebody appearing offline is in no part of it, and no query
-        // below asks about him.
-        const shown = this.visible();
         try {
             if (this.ctx) {
                 const rows = await this.ctx.db
@@ -929,6 +991,21 @@ export class GlobalChatRoom implements MmTransport {
             // Best-effort: on a query failure everyone falls back to 'idle'
             // (still listed, just uncategorised).
         }
+        return players.map((p) => ({
+            ...p,
+            status: statusByUser.get(p.userId) ?? 'idle',
+            // Omitted, not null, outside a room or in a tournament room. Additive.
+            lobbyId: lobbyByUser.get(p.userId),
+        }));
+    }
+
+    /**
+     * Rating, place and badge of these players, in the order given: everything about them that
+     * does not depend on being connected. A constant number of queries for the whole group.
+     * `known` is false when the ratings could not be read, which leaves every number null.
+     */
+    private async describe(people: readonly PlayerIdentity[]): Promise<{ players: DescribedPlayer[]; known: boolean }> {
+        const ratingByUser = new Map<string, number>();
         // Ratings for whoever is connected. Queried here rather than cached on the
         // socket at connect time so it cannot go stale after a match — and this runs
         // only when somebody joins or leaves, never on a timer, so it is not a hot path.
@@ -952,7 +1029,7 @@ export class GlobalChatRoom implements MmTransport {
         const gamesByUser = new Map<string, number>();
         const gamesTeamByUser = new Map<string, number>();
         try {
-            const ids = [...new Set(shown.map((a) => a.userId))];
+            const ids = [...new Set(people.map((a) => a.userId))];
             if (this.ctx && ids.length > 0) {
                 // Through the same helper the engine reads, the deviation grown to now. Every id
                 // comes back, the defaults standing for "unrated".
@@ -982,35 +1059,27 @@ export class GlobalChatRoom implements MmTransport {
         }
 
         // Each player's place on the 1v1 ladder, for the rank badge in the launcher's players
-        // panel: ONE query for everybody connected, through the same helper the rooms list and
+        // panel: ONE query for everybody asked about, through the same helper the rooms list and
         // the room use, so the three surfaces cannot disagree about who is 3rd. 0 = not on the
         // ladder (the Discovery badge); a user missing from the map — the helper failed — is
         // sent WITHOUT the field, which the launcher reads as "unknown" and draws no badge.
-        const connectedIds = shown.map((a) => a.userId);
+        const askedIds = people.map((a) => a.userId);
         const ranks = this.ctx
-            ? await ladderRanks(this.ctx, connectedIds, 'default')
+            ? await ladderRanks(this.ctx, askedIds, 'default')
             : new Map<string, number>();
         // The team ladder and the badge preference, for the badge each player CHOSE (design
         // handoff 51b-51c). Read here rather than cached on the socket for the reason the
         // ratings are: a preference changed mid-session must show on the next broadcast, and
         // POST /me/badge-mode calls refreshPlayers() to cause one.
         const teamRanks = this.ctx
-            ? await ladderRanks(this.ctx, connectedIds, 'team')
+            ? await ladderRanks(this.ctx, askedIds, 'team')
             : new Map<string, number>();
         const modes = this.ctx
-            ? await badgeModes(this.ctx, connectedIds)
+            ? await badgeModes(this.ctx, askedIds)
             : new Map<string, BadgeMode>();
 
-        const out: {
-            userId: string; login: string; avatarUrl: string | null;
-            status: string; rating: number | null; rd: number | null; ladderRank?: number;
-            ratingTeam: number | null; rdTeam: number | null; ladderRankTeam?: number;
-            badgeMode?: string;
-            gamesPlayed?: number; gamesPlayedTeam?: number;
-            inPlacement?: boolean; inPlacementTeam?: boolean;
-            lobbyId?: string;
-        }[] = [];
-        for (const a of shown) {
+        const out: DescribedPlayer[] = [];
+        for (const a of people) {
             // A player still being PLACED is listed without that ladder's number: presence is ONE
             // payload for everybody, so it goes to nobody, and his own launcher takes it from his
             // standing (src/elo/placementPrivacy.ts). The progress beside it stays.
@@ -1018,7 +1087,6 @@ export class GlobalChatRoom implements MmTransport {
                 userId: a.userId,
                 login: a.login,
                 avatarUrl: a.avatarUrl,
-                status: statusByUser.get(a.userId) ?? 'idle',
                 rating: ratingsKnown ? (ratingByUser.get(a.userId) ?? DEFAULT_RATING) : null,
                 // Same null rule as the rating: a query that threw says nothing about anyone,
                 // and no row means unrated, which is exactly what the default deviation means.
@@ -1034,11 +1102,9 @@ export class GlobalChatRoom implements MmTransport {
                     ? isInPlacement(gamesByUser.get(a.userId) ?? 0, 'default') : undefined,
                 inPlacementTeam: ratingsKnown
                     ? isInPlacement(gamesTeamByUser.get(a.userId) ?? 0, 'team') : undefined,
-                // Omitted, not null, outside a room or in a tournament room. Additive.
-                lobbyId: lobbyByUser.get(a.userId),
             }));
         }
-        return out;
+        return { players: out, known: ratingsKnown };
     }
 
     /** `instead` gives some users their own copy of the frame (userId → frame), for the

@@ -1076,6 +1076,8 @@ function listView(t: store.TournamentListRow): Record<string, unknown> {
         // Additive (2026-12-24), UTC like the two above. The note is only in the detail.
         starts_at: t.starts_at ?? null,
         finished_at: t.finished_at ?? null,
+        // Additive (2026-12-28): the Library says who won the last one without opening it.
+        winner_name: t.winner_name ?? null,
     };
 }
 
@@ -1211,6 +1213,7 @@ async function buildDetail(ctx: AppContext, id: string): Promise<unknown> {
     // undecided and nobody could tell whether to wait, replay or award it.
     const rosterIds = new Map<string, string[]>(
         [...rosters].map(([eid, members]) => [eid, members.map((m) => m.user_id)]));
+    const playedMatches = await store.matchIdsOf(ctx.db, t.id);
     const pendingReports = new Map<string, { state: string; match_id: string }>();
     if (t.status === 'running') {
         for (const m of bracket) {
@@ -1286,6 +1289,9 @@ async function buildDetail(ctx: AppContext, id: string): Promise<unknown> {
             // 'awaiting_confirmation' | 'teams_mismatch' | 'undecided' | 'lineups_do_not_match',
             // or null. Additive: an older launcher ignores it.
             pending_report: pendingReports.get(m.id) ?? null,
+            // The stored match that decided it, so the launcher can open it. Null for a bye, a
+            // walkover or a result put in by hand. Additive.
+            match_id: playedMatches.get(m.id) ?? null,
         })),
     };
 }

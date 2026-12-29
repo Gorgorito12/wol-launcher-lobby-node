@@ -277,6 +277,14 @@ export async function loadBracket(db: Db, tournamentId: string): Promise<Bracket
     return (r.results ?? []).map(toBracketMatch);
 }
 
+/** The stored match behind each slot of a bracket that has one: slot id → match id. */
+export async function matchIdsOf(db: Db, tournamentId: string): Promise<Map<string, string>> {
+    const r = await db.prepare(
+        `SELECT id, match_id FROM tournament_matches WHERE tournament_id = ? AND match_id IS NOT NULL`,
+    ).bind(tournamentId).all<{ id: string; match_id: string }>();
+    return new Map((r.results ?? []).map((x) => [x.id, x.match_id]));
+}
+
 export function toBracketMatch(row: TournamentMatchRow): BracketMatch {
     return {
         id: row.id,
@@ -438,6 +446,8 @@ export interface TournamentListRow {
     last_activity_at: string;
     starts_at: string | null;
     finished_at: string | null;
+    /** Who won it, by the name the bracket shows. Null while it is played. */
+    winner_name: string | null;
 }
 
 export const LIST_COLUMNS = `
@@ -445,6 +455,7 @@ export const LIST_COLUMNS = `
     t.status, t.capacity, t.confirmed_count, t.created_at, t.last_activity_at, t.visibility,
     t.starts_at, t.finished_at,
     (SELECT ${USER_DISPLAY_NAME_SQL} FROM users u WHERE u.id = t.owner_user_id) AS owner_name,
+    (SELECT e.display_name FROM tournament_entrants e WHERE e.id = t.winner_entrant_id) AS winner_name,
     (SELECT COUNT(*) FROM tournament_entrants e
       WHERE e.tournament_id = t.id
         AND e.status IN ('pending','confirmed','waitlist')) AS entrant_count,
