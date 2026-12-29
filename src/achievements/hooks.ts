@@ -13,11 +13,14 @@
  * player nothing but a delay — the next match, or opening his profile, evaluates again.</p>
  */
 import type { AppContext } from '../context';
-import { countEarned, evaluateAndAward, type Awarded } from './store';
-import { medalCount } from './catalog';
-import { medalRef, type MedalRef } from './payload';
+import { evaluateAndAward, listEarned, type Awarded } from './store';
+import { catalogFor, GENERAL_KEY, legacyCatalogFor, medalsIn } from './catalog';
+import { countByList, legacyHome, legacyRows, medalRef, type Catalog, type MedalRef } from './payload';
 
 export type Schedule = (fn: () => void, ms: number) => unknown;
+
+/** What a launcher says it speaks to be told of the general list; one that does not says `achievements` only. */
+export const GENERAL_FEATURE = 'achievements_general';
 
 /** The frame a launcher that said it speaks `achievements` receives for its new medals. */
 export interface AchievementUnlockedFrame {
@@ -66,8 +69,10 @@ export class AchievementsBatcher {
     }
 }
 
-/** Group what one evaluation handed out into the frames to push (unseen medals only). */
-export function framesFor(awarded: readonly Awarded[], earnedByMod: ReadonlyMap<string, number>): AchievementUnlockedFrame[] {
+/** Group what one evaluation handed out into the frames to push (unseen medals only), one per list. */
+export function framesFor(
+    awarded: readonly Awarded[], earnedByMod: ReadonlyMap<string, number>, of: Catalog = catalogFor,
+): AchievementUnlockedFrame[] {
     const byMod = new Map<string, Awarded[]>();
     for (const a of awarded) {
         if (a.seen) continue;
@@ -75,26 +80,35 @@ export function framesFor(awarded: readonly Awarded[], earnedByMod: ReadonlyMap<
         list.push(a);
         byMod.set(a.modKey, list);
     }
-    return [...byMod.entries()].map(([mod, list]) => ({
+    return [...byMod.entries()].map(([mod, list]): AchievementUnlockedFrame => ({
         type: 'achievement_unlocked',
         mod,
         items: list.flatMap((x) => {
-            const ref = medalRef(mod, x.id, x.tier, x.earnedAt);
+            const ref = medalRef(mod, x.id, x.tier, x.earnedAt, of);
             return ref ? [ref] : [];
         }),
         earned: earnedByMod.get(mod) ?? list.length,
-        total: medalCount(mod),
-    }));
+        total: medalsIn(of(mod)),
+    })).filter((f) => f.items.length > 0);
 }
 
 /** Evaluate these players and tell each launcher what it has just earned. */
 export async function evaluateAndPush(ctx: AppContext, userIds: readonly string[]): Promise<void> {
     for (const userId of userIds) {
         try {
-            const { awarded } = await evaluateAndAward(ctx, userId);
+            const { awarded, progress } = await evaluateAndAward(ctx, userId);
             if (!awarded.some((a) => !a.seen)) continue;
-            const counts = await countEarned(ctx.db, userId);
-            for (const frame of framesFor(awarded, counts)) {
+            const earned = await listEarned(ctx.db, userId);
+            const told = framesFor(awarded, countByList(earned))
+                .every((frame) => ctx.globalChat.sendToFeature(userId, GENERAL_FEATURE, frame));
+            if (told) continue;
+            // An older launcher, or none: the same medals where it knows them, without the new ones.
+            const mods = [...progress.keys()];
+            const old = awarded.flatMap((a) => {
+                const modKey = a.modKey === GENERAL_KEY ? legacyHome(a.id, mods) : a.modKey;
+                return modKey ? [{ ...a, modKey }] : [];
+            });
+            for (const frame of framesFor(old, countByList(legacyRows(earned, mods), legacyCatalogFor), legacyCatalogFor)) {
                 ctx.globalChat.sendToFeature(userId, 'achievements', frame);
             }
         } catch { /* best-effort: the next evaluation catches up */ }

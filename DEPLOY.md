@@ -1391,7 +1391,7 @@ npm run admin -- highlights:post 2026-10      # dry run: prints the exact JSON i
 Paste that JSON into any Discord embed viewer to see it. `--apply` posts; nothing is posted by
 the dry run.
 
-## Achievements (medals per game, 2026-11-21)
+## Achievements (medals, 2026-11-21; general and per mod since 2026-12-29)
 
 Migration `0036_achievements.sql` adds `player_achievements` and two indexes; it applies itself on
 start like every other. The medals, their rules and their limits live in `src/achievements/`
@@ -1418,7 +1418,33 @@ all visible at once. The age and podium medals use the ladder as it is the day i
 history is stored, so nobody gets an age he held only in the past.
 
 **Taking one back:** `npm run admin -- achievements:revoke <player> <mod> <id> [--tier N] --apply`.
-The row stays with `revoked_at`, so it is not given again.
+The row stays with `revoked_at`, so it is not given again. For a general medal the mod is `general`,
+and it goes from the mods it had been won in too.
+
+**Two kinds of list (2026-12-29).** A medal that asks for a civilization, a map or a rule of the room is
+of a mod, and only that mod's matches earn it. Every other medal is general: held once, under the
+`mod_key` `*`, with the matches of every mod added up. Which is which is decided by the rule of the
+medal (`OF_A_MOD` in `catalog.ts`), never by a list of ids. Totals: 67 general, 39 Wars of Liberty, 21
+The Asian Dynasties, 9 every other mod; five of each mod are new ("In this mod" and "Complete Collection").
+
+- **Launchers older than that** go on being sent the lists below (101, 61 and 59), from the same rows: a
+  request without `general=1` and a hello without `achievements_general` are how they are told apart. A
+  general medal won since is shown to them in one mod, the one the player plays most of those that had it.
+- **Migration `0042_general_achievements.sql`** copies each general medal already won to `*`, once, with
+  the oldest date. It deletes and changes nothing. Its date is the new epoch: what the matches of before
+  it earn is born seen, so nobody is told a dozen medals at once.
+
+**Deploying it**, with no rooms open:
+
+```bash
+npm run admin -- migrations:try                   # before the restart: the same migration on a copy of
+                                                  # the database. It must say that 0 medals changed
+sudo systemctl restart wol-lobby                  # applies it
+npm run admin -- achievements:backfill            # then the usual two steps: another player's profile
+npm run admin -- achievements:backfill --apply    # only shows what is stored
+```
+
+`migrations:try` works for any pending migration, and says how many rows each table gained.
 
 **The limits** (constants in `src/achievements/rules.ts`): a match counts if it came from a launcher
 room, lasted 3 minutes and everybody in it was in the room; at most 3 wins a day against the same
@@ -1426,13 +1452,13 @@ side count; a rated win the ELO discounted below half earns nothing; ages and th
 table of 10 or more; Champion, Organiser, In the Bracket and Finalist need a tournament with 3
 games played.
 
-**The catalogue (2026-12-21):** Wars of Liberty 97 achievements / 101 medals, The Asian Dynasties
+**The catalogue of before (2026-12-21), which older launchers still see:** Wars of Liberty 97 achievements / 101 medals, The Asian Dynasties
 57 / 61, every other mod 55 / 59 ("Promotion" is five medals). Design 121 drew 36 / 40 and 37 / 41;
 long goals, quick match, tournament play, the continents and eight historical wars of Wars of
 Liberty, and the nine platinum **feats** came on 2026-11-26, and 29 more for Wars of Liberty alone on
 2026-12-21: eight more wars and "Historian", room rules, rivalries, and medals about months, maps,
-tournaments and the monthly highlights. "Living Legend" asks 75 there (it was 54); whoever already
-holds it keeps it.
+tournaments and the monthly highlights. "Living Legend" asks 50 of the other 66 general medals (it was 75
+in Wars of Liberty); whoever already holds it keeps it.
 
 **How three of them are judged:**
 - *Welcome Party* counts competitive matches in which the rival was playing one of his own placement
@@ -1448,7 +1474,7 @@ holds it keeps it.
 number (1850) rather than ship a medal nobody can earn. The other feats scale from medals players
 already hold (1v1 and team wins x2, 250 wins, 3 tournaments, the first place of a table of 10, ten
 competitive 1v1 wins in a row, 100 wins with one civilization, and "Living Legend": three in four of
-the game's other medals, counting the stored ones). A quick match is one whose room the queue opened
+the other general medals, counting the stored ones). A quick match is one whose room the queue opened
 (`lobbies.matchmaking_match_id`).
 
 **After deploying the medals of 2026-11-26 or 2026-12-21** run `npm run admin -- achievements:backfill`
@@ -1456,7 +1482,7 @@ the game's other medals, counting the stored ones). A quick match is one whose r
 explains, and it also works out the highlights of every past month once, so no player waits for it.
 
 **Adding a medal later:** an addition is an edit to `catalog.ts`, but the history after the
-migration epoch is NOT born seen, so every player whose past matches already satisfy the new medal
+migration epoch (`ACHIEVEMENTS_MIGRATION` in `store.ts`) is NOT born seen, so every player whose past matches already satisfy the new medal
 would be told about it on his next match. Run `achievements:backfill --apply` right after deploying
 the change: it writes them all as seen first.
 

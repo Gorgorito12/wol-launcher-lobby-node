@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluate, type EvalInput, type MatchRow } from './evaluate';
-import { TAD_KEY } from './catalog';
+import { GENERAL_KEY, isGeneral, TAD_KEY } from './catalog';
 import { AGE_FLOORS } from '../elo/ages';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -49,21 +49,29 @@ function input(matches: MatchRow[], extra: Partial<EvalInput> = {}): EvalInput {
     };
 }
 
-const earned = (r: ReturnType<typeof evaluate>, mod: string, id: string) => (r.get(mod)?.get(id)?.earned ?? []).length > 0;
+/** A medal where it is held: the general list, or the mod's when it is one of the mod's own (design 169). */
+const item = (r: ReturnType<typeof evaluate>, mod: string, id: string) => r.get(isGeneral(id) ? GENERAL_KEY : mod)!.get(id)!;
+const earned = (r: ReturnType<typeof evaluate>, mod: string, id: string) =>
+    (r.get(isGeneral(id) ? GENERAL_KEY : mod)?.get(id)?.earned ?? []).length > 0;
 
 test('the first match and the first win earn their medals', () => {
     const r = evaluate(input([match({})]));
     assert.ok(earned(r, 'wol', 'baptism_of_fire'));
     assert.ok(earned(r, 'wol', 'first_blood'));
     assert.ok(!earned(r, 'wol', 'veteran'));
-    assert.equal(r.get('wol')!.get('veteran')!.value, 1);
+    assert.equal(item(r, 'wol', 'veteran').value, 1);
 });
 
 test("THE_ONE_THAT_MATTERS: Wars of Liberty's wins count for nothing in TAD", () => {
     const rows = Array.from({ length: 12 }, () => match({}));
     const r = evaluate(input(rows));
-    assert.equal(r.get('wol')!.get('conqueror')!.value, 12);
+    assert.equal(item(r, 'wol', 'mod_banner').value, 12);
     assert.ok(!r.has(TAD_KEY));
+    const both = evaluate(input([...rows, match({ modKey: TAD_KEY })]));
+    assert.equal(item(both, TAD_KEY, 'mod_banner').value, 1);
+    // What does not ask for a mod adds them up, and is in neither.
+    assert.equal(item(both, 'wol', 'conqueror').value, 13);
+    assert.ok(!both.get('wol')!.has('conqueror') && !both.get(TAD_KEY)!.has('conqueror'));
 });
 
 test('a match that is not countable earns nothing', () => {
@@ -85,11 +93,11 @@ test('a match that is not countable earns nothing', () => {
 test('at most three wins a day against the same rival count', () => {
     const rows = Array.from({ length: 6 }, () => match({ opp: 'friend' }));
     const r = evaluate(input(rows));
-    assert.equal(r.get('wol')!.get('conqueror')!.value, 3);
+    assert.equal(item(r, 'wol', 'conqueror').value, 3);
     // Another day, three more.
     const next = Array.from({ length: 3 }, (_, i) => match({ opp: 'friend', atMs: T0 + DAY + i * 60_000 }));
     const r2 = evaluate(input([...rows, ...next]));
-    assert.equal(r2.get('wol')!.get('conqueror')!.value, 6);
+    assert.equal(item(r2, 'wol', 'conqueror').value, 6);
 });
 
 test('a rated win the ELO discounted below half earns no medal and breaks no streak', () => {
@@ -99,7 +107,7 @@ test('a rated win the ELO discounted below half earns no medal and breaks no str
         match({}),
     ];
     const r = evaluate(input(rows));
-    assert.equal(r.get('wol')!.get('conqueror')!.value, 5);
+    assert.equal(item(r, 'wol', 'conqueror').value, 5);
     assert.ok(earned(r, 'wol', 'unstoppable'));
 });
 
@@ -122,20 +130,20 @@ function rated(i: number, p: Partial<MatchRow> & { opp?: string; oppRating?: num
 test('the ELO medals are locked while being placed', () => {
     const rows = Array.from({ length: 5 }, (_, i) => rated(i, { ratingAfter: 1900 }));
     const r = evaluate(input(rows, { gamesPlayed: { default: 5, team: 0 } }));
-    const contender = r.get('wol')!.get('contender')!;
+    const contender = item(r, 'wol', 'contender');
     assert.equal(contender.locked, 'placement');
     assert.equal(contender.value, undefined);
     assert.ok(!earned(r, 'wol', 'contender'));
 });
 
-test('reaching 1600 needs a WIN of this game past placement', () => {
+test('reaching 1600 needs a WIN past placement', () => {
     const rows = [
         ...Array.from({ length: 10 }, (_, i) => rated(i)),
         rated(11, { result: 0, ratingAfter: 1650 }),
     ];
     const r = evaluate(input(rows, { gamesPlayed: { default: 11, team: 0 } }));
     assert.ok(!earned(r, 'wol', 'contender'));
-    assert.equal(r.get('wol')!.get('contender')!.value, 1650);
+    assert.equal(item(r, 'wol', 'contender').value, 1650);
     const won = evaluate(input([...rows, rated(12, { ratingAfter: 1610 })], { gamesPlayed: { default: 12, team: 0 } }));
     assert.ok(earned(won, 'wol', 'contender'));
     assert.ok(earned(won, 'wol', 'elite'), 'Industrial (1400) is below Imperial');
@@ -148,7 +156,7 @@ test('a rank medal asks for the ELO at which the badge changes', () => {
         ['elite', 'industrial'], ['contender', 'imperial'], ['legend', 'sovereign'],
         ['old_guard', 'industrial'], ['vanguard', 'imperial'], ['high_command', 'sovereign'],
     ];
-    const defs = evaluate(input([match({})])).get('wol');
+    const defs = evaluate(input([match({})])).get(GENERAL_KEY);
     for (const [id, age] of medals) assert.equal(defs?.get(id)?.goal, floors.get(age), id);
 });
 
@@ -158,14 +166,15 @@ test('a rating reached in placement does not count', () => {
     assert.ok(!earned(r, 'wol', 'contender'));
 });
 
-test('Graduate goes to the game of the match that finished placement', () => {
+test('Graduate is one placement across the mods, and is held once', () => {
     const rows = [
         ...Array.from({ length: 9 }, (_, i) => rated(i, { modKey: TAD_KEY })),
         rated(10, { modKey: 'wol' }),
     ];
     const r = evaluate(input(rows));
     assert.ok(earned(r, 'wol', 'graduate'));
-    assert.ok(!earned(r, TAD_KEY, 'general') && !r.get(TAD_KEY)!.has('graduate'));
+    assert.ok(!r.get('wol')!.has('graduate') && !r.get(TAD_KEY)!.has('graduate'));
+    assert.ok(!earned(evaluate(input(rows.slice(1))), 'wol', 'graduate'), 'nine are not a placement');
 });
 
 test('Giant Slayer: beating someone 200 above, never in placement', () => {
@@ -179,29 +188,30 @@ test('Giant Slayer: beating someone 200 above, never in placement', () => {
 test('Promotion and On Top need a table of ten', () => {
     const rows = [rated(1)];
     const small = evaluate(input(rows, { position: { default: { rank: 1, size: 4, rating: 1850 } } }));
-    assert.equal(small.get('wol')!.get('promotion')!.earned.length, 0);
+    assert.equal(item(small, 'wol', 'promotion').earned.length, 0);
     assert.ok(!earned(small, 'wol', 'on_top'));
     const big = evaluate(input(rows, { position: { default: { rank: 1, size: 20, rating: 1850 } } }));
-    assert.equal(big.get('wol')!.get('promotion')!.earned.length, 5);
+    assert.equal(item(big, 'wol', 'promotion').earned.length, 5);
     assert.ok(earned(big, 'wol', 'on_top'));
 });
 
 test('Promotion is cumulative: an industrial player holds colonial and fortress too', () => {
     const r = evaluate(input([rated(1)], { position: { default: { rank: 8, size: 20, rating: 1500 } } }));
-    const tiers = r.get('wol')!.get('promotion')!.earned.map((e) => e.tier);
+    const tiers = item(r, 'wol', 'promotion').earned.map((e) => e.tier);
     assert.deepEqual(tiers, [1, 2, 3]);
 });
 
 test('Promotion follows the ELO, not the place: first with 1650 is Imperial, not Sovereign', () => {
     const r = evaluate(input([rated(1)], { position: { default: { rank: 1, size: 20, rating: 1650 } } }));
-    assert.equal(r.get('wol')!.get('promotion')!.earned.length, 4);
+    assert.equal(item(r, 'wol', 'promotion').earned.length, 4);
 });
 
-test("a place on the ladder is credited to the game of the latest rated match", () => {
+test('a place on the ladder counts whatever the mod of the latest rated match', () => {
     const rows = [rated(1, { modKey: 'wol' }), rated(2, { modKey: TAD_KEY })];
     const r = evaluate(input(rows, { position: { default: { rank: 1, size: 20, rating: 1850 } } }));
-    assert.ok(earned(r, TAD_KEY, 'promotion'));
-    assert.ok(!earned(r, 'wol', 'promotion'));
+    assert.equal(item(r, TAD_KEY, 'promotion').earned.length, 5);
+    assert.ok(earned(r, TAD_KEY, 'on_top'));
+    assert.ok(!r.get('wol')!.has('promotion') && !r.get(TAD_KEY)!.has('promotion'));
 });
 
 test("TAD's family medals and rivalries", () => {
@@ -216,7 +226,7 @@ test("TAD's family medals and rivalries", () => {
     assert.ok(earned(r, TAD_KEY, 'clash_of_civilizations'));
     assert.ok(earned(r, TAD_KEY, 'mirror'));
     assert.ok(!earned(r, TAD_KEY, 'native_resistance'));
-    assert.equal(r.get(TAD_KEY)!.get('complete_empire')!.value, 3);
+    assert.equal(item(r, TAD_KEY, 'complete_empire').value, 3);
 });
 
 test('the room rules decide the rule medals', () => {
@@ -246,23 +256,26 @@ test('a team win is a win with a teammate', () => {
         ],
     });
     const r = evaluate(input([team]));
-    assert.equal(r.get('wol')!.get('brothers_in_arms')!.value, 1);
-    assert.equal(r.get('wol')!.get('diplomat')!.value, 2);
+    assert.equal(item(r, 'wol', 'brothers_in_arms').value, 1);
+    assert.equal(item(r, 'wol', 'diplomat').value, 2);
 });
 
-test('Host counts the rooms he opened in this game', () => {
+test('Host counts the rooms he opened, of every mod', () => {
     const rooms = Array.from({ length: 20 }, (_, i) => ({ modKey: 'wol', atMs: T0 + i, lobbyId: `r${i}` }));
     const r = evaluate(input([match({})], { hostedRooms: rooms }));
     assert.ok(earned(r, 'wol', 'host'));
-    const tad = evaluate(input([match({})], { hostedRooms: rooms.map((x) => ({ ...x, modKey: TAD_KEY })) }));
-    assert.ok(!earned(tad, 'wol', 'host'));
+    const half = evaluate(input([match({})], { hostedRooms: rooms.map((x, i) => (i % 2 ? { ...x, modKey: TAD_KEY } : x)) }));
+    assert.ok(earned(half, 'wol', 'host'));
+    // The mod of a room is free text: one that names the general list itself is no room of it.
+    const claimed = evaluate(input([match({})], { hostedRooms: rooms.map((x, i) => (i ? x : { ...x, modKey: GENERAL_KEY })) }));
+    assert.equal(item(claimed, 'wol', 'host').value, 19);
 });
 
 test('evaluating twice gives the same answer', () => {
     const rows = Array.from({ length: 8 }, () => match({}));
     const a = evaluate(input(rows));
     const b = evaluate(input(rows));
-    const flat = (m: ReturnType<typeof evaluate>) => JSON.stringify([...m.get('wol')!.entries()].map(([k, v]) => [k, v.earned]));
+    const flat = (m: ReturnType<typeof evaluate>) => JSON.stringify([...m].map(([mod, list]) => [mod, [...list].map(([k, v]) => [k, v.earned])]));
     assert.equal(flat(a), flat(b));
 });
 
@@ -274,7 +287,7 @@ const side = (mine: boolean, n: number, prefix: string) => Array.from({ length: 
 
 test('Steadfast counts days, not matches', () => {
     const sameDay = Array.from({ length: 40 }, (_, i) => match({ atMs: T0 + i * 60_000, opp: `o${i}` }));
-    assert.equal(evaluate(input(sameDay)).get('wol')!.get('steadfast')!.value, 1);
+    assert.equal(item(evaluate(input(sameDay)), 'wol', 'steadfast').value, 1);
     const days = Array.from({ length: 30 }, (_, i) => match({ atMs: T0 + i * DAY }));
     assert.ok(earned(evaluate(input(days)), 'wol', 'steadfast'));
 });
@@ -305,20 +318,20 @@ test('All-Rounder: a win in each of 1v1, 2v2 and 3v3', () => {
     const v2 = match({ team: 1, others: [...side(true, 1, 'a'), ...side(false, 2, 'b')] });
     const v3 = match({ team: 1, others: [...side(true, 2, 'c'), ...side(false, 3, 'd')] });
     const uneven = match({ team: 1, others: [...side(true, 1, 'e'), ...side(false, 3, 'f')] });
-    assert.equal(evaluate(input([match({}), v2, uneven])).get('wol')!.get('all_rounder')!.value, 2);
+    assert.equal(item(evaluate(input([match({}), v2, uneven])), 'wol', 'all_rounder').value, 2);
     assert.ok(earned(evaluate(input([match({}), v2, v3])), 'wol', 'all_rounder'));
 });
 
 test('only matches the quick-match queue made count as quick matches', () => {
     const r = evaluate(input([match({}), match({ quickMatch: true })]));
     assert.ok(earned(r, 'wol', 'ready_for_battle'));
-    assert.equal(r.get('wol')!.get('skirmisher')!.value, 1);
+    assert.equal(item(r, 'wol', 'skirmisher').value, 1);
     assert.ok(!earned(evaluate(input([match({}), match({ quickMatch: true, result: 0 })])), 'wol', 'ready_for_battle'));
 });
 
 test('a continent needs a win with each of its civilizations', () => {
     const africa = ['Ethiopians', 'Egyptians', 'Zulu', 'Australians'].map((civ) => match({ civ }));
-    assert.equal(evaluate(input(africa)).get('wol')!.get('africa_oceania')!.value, 4);
+    assert.equal(item(evaluate(input(africa)), 'wol', 'africa_oceania').value, 4);
     assert.ok(earned(evaluate(input([...africa, match({ civ: 'Maori' })])), 'wol', 'africa_oceania'));
 });
 
@@ -332,15 +345,15 @@ test('a historical war is won from either side, and only against the other', () 
     assert.ok(!earned(war('Spanish', 'Brazilians'), 'wol', 'war_independence'));
 });
 
-test('the tournament medals come from their events, in their own game', () => {
+test('the tournament medals come from their events, of any mod', () => {
     const ev = [{ modKey: 'wol', atMs: T0, tournamentId: 't1' }];
     const r = evaluate(input([], { tournamentsPlayed: ev, finalistOf: ev }));
     assert.ok(earned(r, 'wol', 'in_the_bracket'));
     assert.ok(earned(r, 'wol', 'finalist'));
     assert.ok(!earned(r, 'wol', 'champion'));
     const other = evaluate(input([match({})], { tournamentsPlayed: ev.map((e) => ({ ...e, modKey: TAD_KEY })) }));
-    assert.ok(!earned(other, 'wol', 'in_the_bracket'));
     assert.ok(earned(other, TAD_KEY, 'in_the_bracket'));
+    assert.ok(!earned(other, TAD_KEY, 'finalist'));
 });
 
 // ---------------------------------------------------------------- the feats (platinum, 2026-11-26)
@@ -360,7 +373,7 @@ test('Iron Streak counts competitive 1v1 wins only; a casual match neither adds 
     const r = evaluate(input(withCasuals));
     assert.ok(earned(r, 'wol', 'iron_streak'));
     const nineAndCasual = [...ten.slice(0, 9), match({})];
-    assert.equal(evaluate(input(nineAndCasual)).get('wol')!.get('iron_streak')!.value, 9);
+    assert.equal(item(evaluate(input(nineAndCasual)), 'wol', 'iron_streak').value, 9);
     const broken = [...ten.slice(0, 5), rated(20, { result: 0 }), ...ten.slice(5)];
     assert.ok(!earned(evaluate(input(broken)), 'wol', 'iron_streak'));
 });
@@ -370,33 +383,33 @@ test('a team win does not feed the 1v1 streak', () => {
     assert.ok(!earned(evaluate(input(rows)), 'wol', 'iron_streak'));
 });
 
-test('Triple Crown is the third tournament won in this game', () => {
+test('Triple Crown is the third tournament won, whatever its mod', () => {
     const ev = (n: number, mod = 'wol') => Array.from({ length: n }, (_, i) => ({ modKey: mod, atMs: T0 + i, tournamentId: `t${i}` }));
     const two = evaluate(input([match({})], { championOf: ev(2) }));
     assert.ok(earned(two, 'wol', 'champion'));
     assert.ok(!earned(two, 'wol', 'triple_crown'));
-    assert.equal(two.get('wol')!.get('triple_crown')!.value, 2);
+    assert.equal(item(two, 'wol', 'triple_crown').value, 2);
     const three = evaluate(input([match({})], { championOf: ev(3) }));
-    assert.equal(three.get('wol')!.get('triple_crown')!.earned[0]!.tournamentId, 't2');
-    assert.ok(!earned(evaluate(input([match({})], { championOf: [...ev(2), ...ev(1, TAD_KEY)] })), 'wol', 'triple_crown'));
+    assert.equal(item(three, 'wol', 'triple_crown').earned[0]!.tournamentId, 't2');
+    assert.ok(earned(evaluate(input([match({})], { championOf: [...ev(2), ...ev(1, TAD_KEY)] })), 'wol', 'triple_crown'));
 });
 
 test('Living Legend counts the stored medals too, and never itself', () => {
-    const goal = evaluate(input([match({})])).get('wol')!.get('living_legend')!.goal!;
-    assert.equal(goal, 75);
-    // One match earns two medals; 73 stored ones bring it to 75.
-    const stored = Array.from({ length: 73 }, (_, i) => `stored_${i}|0`);
-    assert.ok(earned(evaluate(input([match({})], { held: { wol: stored } })), 'wol', 'living_legend'));
+    const goal = item(evaluate(input([match({})])), 'wol', 'living_legend').goal!;
+    assert.equal(goal, 50);
+    // One match earns two general medals; 48 stored ones bring it to 50.
+    const stored = Array.from({ length: 48 }, (_, i) => `stored_${i}|0`);
+    assert.ok(earned(evaluate(input([match({})], { held: { [GENERAL_KEY]: stored } })), 'wol', 'living_legend'));
     // Its own stored row does not count toward it.
-    const withItself = [...stored.slice(0, 72), 'living_legend|0'];
-    assert.ok(!earned(evaluate(input([match({})], { held: { wol: withItself } })), 'wol', 'living_legend'));
-    // A medal held in another game does not count here.
-    assert.ok(!earned(evaluate(input([match({})], { held: { [TAD_KEY]: stored } })), 'wol', 'living_legend'));
+    const withItself = [...stored.slice(0, 47), 'living_legend|0'];
+    assert.ok(!earned(evaluate(input([match({})], { held: { [GENERAL_KEY]: withItself } })), 'wol', 'living_legend'));
+    // A medal of a mod does not count: it asks for the general ones.
+    assert.ok(!earned(evaluate(input([match({})], { held: { wol: stored } })), 'wol', 'living_legend'));
 });
 
 // ---------------------------------------------------------------- the medals of 2026-12-21 («Logros nuevos»)
 
-const itemOf = (rows: MatchRow[], id: string, extra: Partial<EvalInput> = {}) => evaluate(input(rows, extra)).get('wol')!.get(id)!;
+const itemOf = (rows: MatchRow[], id: string, extra: Partial<EvalInput> = {}) => item(evaluate(input(rows, extra)), 'wol', id);
 const times = (n: number, p: (i: number) => MatchRow): MatchRow[] => Array.from({ length: n }, (_, i) => p(i));
 
 test('every new war is won by either side, and by nobody else', () => {
@@ -440,15 +453,14 @@ test('Year of Service counts months, not matches of a month', () => {
     assert.equal(eleven.value, 11);
 });
 
-test('Perfect Placement: the ten of the ladder, all won, in the game that finished them', () => {
+test('Perfect Placement: the ten of the ladder, all won, whatever their mods', () => {
     const ten = times(10, (i) => rated(i, { opp: `p${i}` }));
     assert.equal(itemOf(ten, 'perfect_placement').earned[0]!.matchId, ten[9]!.matchId);
     assert.ok(!itemOf(ten.slice(0, 9), 'perfect_placement').earned.length, 'nine are not a placement');
     assert.ok(!itemOf([...ten.slice(0, 4), rated(20, { result: 0 }), ...ten.slice(4)], 'perfect_placement').earned.length, 'one was lost');
     assert.ok(!itemOf(ten.map((m, i) => (i === 7 ? { ...m, eloFactor: 0.3 } : m)), 'perfect_placement').earned.length, 'a farmed one');
-    // Finished in another game: the medal is that game's.
     const elsewhere = [...ten.slice(0, 9), { ...ten[9]!, modKey: TAD_KEY }];
-    assert.ok(!itemOf(elsewhere, 'perfect_placement').earned.length);
+    assert.ok(itemOf(elsewhere, 'perfect_placement').earned.length, 'the tenth was of another mod');
     // A loss after placement changes nothing.
     assert.ok(itemOf([...ten, rated(30, { result: 0 })], 'perfect_placement').earned.length);
 });
@@ -524,7 +536,8 @@ test('Back to Back: two in a row in the order they finished, and one lost betwee
     const b2b = (runs: ReturnType<typeof run>[]) => itemOf([match({})], 'back_to_back', { tournamentsPlayed: runs }).earned;
     assert.equal(b2b([run(1), run(2)])[0]!.tournamentId, 't2');
     assert.equal(b2b([run(1), run(2, { won: false }), run(3)]).length, 0);
-    assert.equal(b2b([run(1), run(2, { modKey: TAD_KEY, won: false }), run(3)]).length, 1, 'another game does not break it');
+    assert.equal(b2b([run(1), run(2, { modKey: TAD_KEY })]).length, 1, 'two mods are still two in a row');
+    assert.equal(b2b([run(1), run(2, { modKey: TAD_KEY, won: false }), run(3)]).length, 0, 'one lost in another mod breaks it too');
     // The one still being played has no place in the order yet.
     assert.equal(b2b([run(1), { ...run(2, { won: false }), finishedAtMs: undefined }, run(3)] as ReturnType<typeof run>[]).length, 1);
 });
@@ -538,14 +551,41 @@ test('Patron is the third tournament organised; Organiser stays the first', () =
 });
 
 test('Polymath asks a medal of every other group, and the last one dates it', () => {
-    const one = ['baptism_of_fire', 'phoenix', 'ranked_debut', 'team_debut', 'ambassador', 'war_pacific', 'mirror',
-        'lightning_war', 'long_treaty', 'host'].map((id) => `${id}|0`);
+    const one = ['baptism_of_fire', 'phoenix', 'ranked_debut', 'team_debut', 'lightning_war', 'host'].map((id) => `${id}|0`);
     // A single match that earns nothing new: the groups are all stored.
-    assert.ok(itemOf([match({ result: 0 })], 'polymath', { held: { wol: one } }).earned.length);
-    const without = itemOf([match({ result: 0 })], 'polymath', { held: { wol: one.filter((k) => !k.startsWith('mirror')) } });
+    assert.ok(itemOf([match({ result: 0 })], 'polymath', { held: { [GENERAL_KEY]: one } }).earned.length);
+    const without = itemOf([match({ result: 0 })], 'polymath', { held: { [GENERAL_KEY]: one.filter((k) => !k.startsWith('host')) } });
     assert.ok(!without.earned.length);
-    assert.deepEqual([without.value, without.goal], [9, 10]);
-    // A feat is not one of the ten: his own group is the one Polymath fills.
-    const feat = [...one.filter((k) => !k.startsWith('mirror')), 'emperor|0'];
-    assert.ok(!itemOf([match({ result: 0 })], 'polymath', { held: { wol: feat } }).earned.length);
+    assert.deepEqual([without.value, without.goal], [5, 6]);
+    // A feat is not one of the six: his own group is the one Polymath fills.
+    const feat = [...one.filter((k) => !k.startsWith('host')), 'emperor|0'];
+    assert.ok(!itemOf([match({ result: 0 })], 'polymath', { held: { [GENERAL_KEY]: feat } }).earned.length);
+});
+
+// ---------------------------------------------------------------- the general list and each mod's (design 169)
+
+test('a streak of the general list follows every match; one of a mod is not broken elsewhere', () => {
+    const rows = [match({}), match({}), match({}), match({ modKey: TAD_KEY, result: 0 }), match({}), match({})];
+    assert.equal(itemOf(rows, 'unstoppable').value, 3);
+    assert.ok(itemOf(rows.filter((m) => m.modKey === 'wol'), 'unstoppable').earned.length);
+});
+
+test('three wins a day against one rival, in each list on its own', () => {
+    const rows = [...times(3, () => match({ opp: 'friend' })), ...times(3, () => match({ opp: 'friend', modKey: TAD_KEY }))];
+    const r = evaluate(input(rows));
+    assert.equal(item(r, 'wol', 'conqueror').value, 3);
+    assert.equal(item(r, 'wol', 'mod_banner').value, 3);
+    assert.equal(item(r, TAD_KEY, 'mod_banner').value, 3);
+});
+
+test('Complete Collection is every other medal of the mod, Historian among them', () => {
+    const own = [...evaluate(input([match({})])).get('wol')!.keys()].filter((id) => id !== 'mod_complete' && id !== 'mod_first');
+    const held = (ids: string[]) => ({ held: { wol: ids.map((id) => `${id}|0`) } });
+    assert.equal(own.length, 37);
+    assert.ok(itemOf([match({})], 'mod_complete', held(own)).earned.length);
+    const short = itemOf([match({})], 'mod_complete', held(own.filter((id) => id !== 'virtuoso')));
+    assert.ok(!short.earned.length);
+    assert.deepEqual([short.value, short.goal], [37, 38]);
+    // Historian falls out of the wars he holds, and counts in the same pass.
+    assert.ok(itemOf([match({})], 'mod_complete', held(own.filter((id) => id !== 'historian'))).earned.length);
 });

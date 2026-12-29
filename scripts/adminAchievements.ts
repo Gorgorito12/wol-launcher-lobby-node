@@ -10,22 +10,38 @@
  * `achievements:revoke <player> <mod> <id> [--tier N]` — take one medal back. The row stays with
  * revoked_at set, which is what stops the next evaluation from handing it back.
  *
+ * Both take `general` for the list that adds up every mod: its key is `*`, which a shell expands.
+ *
+ * `migrations:try` — what the next restart would do to the database, done to a copy of it.
+ *
  * The age and podium medals are judged from the ladder as it stands NOW: no rank history is
  * stored, so the backfill can only give the place a player holds the day it runs.
  */
 import type { Db } from '../src/db';
 import type { AppContext } from '../src/context';
 import type { CliCtx } from './adminTournaments';
-import { allOf, civKey, mapKey, CIV_LISTS, MAP_LISTS, TAD_FAMILIES, TAD_KEY } from '../src/achievements/catalog';
+import {
+    allOf, civKey, isGeneral, mapKey, CIV_LISTS, GENERAL_KEY, MAP_LISTS, TAD_FAMILIES, TAD_KEY,
+} from '../src/achievements/catalog';
 import { evaluate } from '../src/achievements/evaluate';
-import { awardNew, loadEvalInput, loadHighlightMonths, loadPosition, revoke, achievementsEpochMs } from '../src/achievements/store';
+import {
+    ACHIEVEMENTS_MIGRATION, achievementsEpochMs, awardNew, loadEvalInput, loadHighlightMonths, loadPosition, revoke,
+} from '../src/achievements/store';
 import { isCountable } from '../src/achievements/rules';
 
 export const ACHIEVEMENT_COMMANDS = ['achievements:backfill', 'achievements:revoke'] as const;
 
+/** The general list as it is typed and printed here. */
+const GENERAL = 'general';
+const keyOf = (typed: string): string => {
+    const mod = typed.trim().toLowerCase();
+    return mod === GENERAL ? GENERAL_KEY : mod;
+};
+const nameOf = (key: string): string => key === GENERAL_KEY ? GENERAL : key;
+
 export async function cmdAchievementsBackfill(ctx: AppContext, cli: CliCtx): Promise<void> {
     const db = ctx.db;
-    const onlyMod = cli.flag('mod')?.trim().toLowerCase() || null;
+    const onlyMod = keyOf(cli.flag('mod') ?? '') || null;
     const users = await db.prepare(
         `SELECT DISTINCT user_id AS id FROM match_participants
          UNION SELECT DISTINCT created_by FROM lobbies WHERE created_by IS NOT NULL
@@ -67,7 +83,7 @@ export async function cmdAchievementsBackfill(ctx: AppContext, cli: CliCtx): Pro
         for (const [mod, items] of progress) {
             for (const item of items.values()) {
                 for (const e of item.earned) {
-                    const key = `${mod}  ${item.def.id}${e.tier ? `#${e.tier}` : ''}`;
+                    const key = `${nameOf(mod)}  ${item.def.id}${e.tier ? `#${e.tier}` : ''}`;
                     perMedal.set(key, (perMedal.get(key) ?? 0) + 1);
                 }
             }
@@ -97,13 +113,15 @@ export async function cmdAchievementsBackfill(ctx: AppContext, cli: CliCtx): Pro
 export async function cmdAchievementsRevoke(db: Db, cli: CliCtx, findUserId: (needle: string) => Promise<string | null>): Promise<void> {
     const [player, mod, id] = cli.positionals;
     if (!player || !mod || !id) {
-        console.log('Usage: achievements:revoke <player> <mod> <achievement id> [--tier N]');
+        console.log('Usage: achievements:revoke <player> <mod, or general> <achievement id> [--tier N]');
         return;
     }
+    const key = keyOf(mod);
     const userId = await findUserId(player);
     if (!userId) return;
-    if (!allOf(mod.toLowerCase()).some((a) => a.id === id)) {
-        console.log(`'${id}' is not an achievement of '${mod}'.`);
+    if (!allOf(key).some((a) => a.id === id)) {
+        console.log(`'${id}' is not an achievement of '${mod}'.`
+            + (isGeneral(id) ? ` It is a general one: achievements:revoke ${player} ${GENERAL} ${id}` : ''));
         return;
     }
     const tier = Number(cli.flag('tier') ?? '0');
@@ -111,14 +129,52 @@ export async function cmdAchievementsRevoke(db: Db, cli: CliCtx, findUserId: (ne
     const row = await db.prepare(
         `SELECT earned_at, revoked_at FROM player_achievements
           WHERE user_id = ? AND mod_key = ? AND achievement_id = ? AND tier = ?`,
-    ).bind(userId, mod.toLowerCase(), id, tier).first<{ earned_at: string; revoked_at: string | null }>();
+    ).bind(userId, key, id, tier).first<{ earned_at: string; revoked_at: string | null }>();
     if (!row) { console.log('He does not have that medal.'); return; }
     if (row.revoked_at) { console.log(`Already revoked on ${row.revoked_at}.`); return; }
     console.log(`  ${userId}  ${mod}  ${id}${tier ? `#${tier}` : ''}  earned ${row.earned_at}`);
     if (cli.apply) {
-        await revoke(db, userId, mod, id, tier);
+        await revoke(db, userId, key, id, tier);
         console.log('Done — revoked. It will not be awarded again.');
     } else {
         console.log('Would revoke it. Re-run with --apply.');
     }
+}
+
+/**
+ * Apply to `copy` (a snapshot of the live database, never the database) the migrations the next restart
+ * would apply, and say what they did to it.
+ */
+export async function cmdMigrationsTry(copy: Db, migrationsDir: string, pad: CliCtx['pad']): Promise<void> {
+    const raw = copy.raw();
+    const one = (sql: string) => (raw.prepare(sql).get() as { n: number }).n;
+    const sizes = () => new Map((raw.prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '_migrations' ORDER BY name`,
+    ).all() as Array<{ name: string }>).map((t) => [t.name, one(`SELECT COUNT(*) AS n FROM "${t.name}"`)]));
+
+    const before = sizes();
+    if (before.has('player_achievements')) {
+        raw.exec('DROP TABLE IF EXISTS temp.medals_before; CREATE TEMP TABLE medals_before AS SELECT * FROM player_achievements');
+    }
+    const started = Date.now();
+    const { applied } = copy.migrate(migrationsDir);
+    if (applied.length === 0) {
+        console.log('Nothing to apply: this database already has every migration.');
+        return;
+    }
+    console.log(`Applied to a copy, in ${Date.now() - started} ms: ${applied.join(', ')}`);
+    for (const [name, n] of sizes()) {
+        if (before.get(name) !== n) console.log(`  ${pad(name, 28)} ${before.get(name) ?? 'new'} -> ${n} rows`);
+    }
+    if (applied.includes(ACHIEVEMENTS_MIGRATION) && before.has('player_achievements')) {
+        const general = `player_achievements WHERE mod_key = '${GENERAL_KEY}'`;
+        const lost = one('SELECT COUNT(*) AS n FROM (SELECT * FROM temp.medals_before EXCEPT SELECT * FROM player_achievements)');
+        const twice = `SELECT user_id FROM temp.medals_before WHERE revoked_at IS NULL
+                        AND achievement_id IN (${allOf(GENERAL_KEY).map((d) => `'${d.id}'`).join(', ')})
+                        GROUP BY user_id, achievement_id, tier HAVING COUNT(*) > 1`;
+        console.log(`  General medals: ${one(`SELECT COUNT(*) AS n FROM ${general}`)}, of ${one(`SELECT COUNT(DISTINCT user_id) AS n FROM ${general}`)} players`);
+        console.log(`  Won in more than one mod, now one: ${one(`SELECT COUNT(*) AS n FROM (${twice})`)}, of ${one(`SELECT COUNT(DISTINCT user_id) AS n FROM (${twice})`)} players`);
+        console.log(`  Medals of before that changed or are missing: ${lost}${lost === 0 ? '' : '   <-- STOP, do not restart the server'}`);
+    }
+    console.log('The database itself was not touched. The copy is deleted now.');
 }

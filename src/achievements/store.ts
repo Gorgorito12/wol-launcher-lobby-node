@@ -10,14 +10,18 @@
 import type { Db } from '../db';
 import type { AppContext } from '../context';
 import { sqliteTimestampToMs, toSqliteText } from '../lib/time';
-import { catalogFor, modKeyOf, PROMOTION_TIERS, type Ladder } from './catalog';
+import { GENERAL_KEY, isGeneral, modKeyOf, PROMOTION_TIERS, type Ladder } from './catalog';
 import {
     evaluate, type EvalInput, type MatchRow, type DatedEvent, type ModProgress, type LadderPosition, type TournamentRun,
 } from './evaluate';
 import { HIGHLIGHT_SETTLE_MS, MEDAL_MIN_DURATION_SECONDS, TOURNAMENT_MIN_PLAYED } from './rules';
 import { placementRequired } from '../elo/placement';
 
-export const ACHIEVEMENTS_MIGRATION = '0036_achievements.sql';
+/**
+ * The migration whose day decides what is news: what was won with matches before it is born seen. The
+ * latest one that brought medals (design 169), so its deploy celebrates nobody's history.
+ */
+export const ACHIEVEMENTS_MIGRATION = '0042_general_achievements.sql';
 
 export interface EarnedRow {
     mod_key: string;
@@ -333,7 +337,7 @@ export async function loadPosition(ctx: AppContext, userId: string): Promise<Par
     return out;
 }
 
-/** When the achievements migration was applied: medals for matches before it are born seen. */
+/** When {@link ACHIEVEMENTS_MIGRATION} was applied: medals for matches before it are born seen. */
 let epochMs: number | null | undefined;
 export async function achievementsEpochMs(db: Db): Promise<number> {
     if (epochMs === undefined) {
@@ -405,7 +409,8 @@ export async function evaluateAndAward(
     return { awarded, progress };
 }
 
-/** What he has, every game, revoked ones left out. */
+/** What he has, every list, revoked ones left out. The general medals won before design 169 are here twice:
+ * under {@link GENERAL_KEY}, and in the mod they were won in, for the launchers that only know that one. */
 export async function listEarned(db: Db, userId: string): Promise<EarnedRow[]> {
     const rows = await db.prepare(
         `SELECT mod_key, achievement_id, tier, earned_at, match_id, tournament_id, seen_at
@@ -416,17 +421,11 @@ export async function listEarned(db: Db, userId: string): Promise<EarnedRow[]> {
     return rows.results ?? [];
 }
 
-/** How many medals he holds in each game, counting only medals the catalogue still has. */
-export async function countEarned(db: Db, userId: string): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
-    for (const r of await listEarned(db, userId)) {
-        if (!catalogFor(r.mod_key).some((g) => g.items.some((i) => i.id === r.achievement_id))) continue;
-        out.set(r.mod_key, (out.get(r.mod_key) ?? 0) + 1);
-    }
-    return out;
-}
-
-/** Mark some (or, with none named, all) of his unseen medals as shown. Only ever his own rows. */
+/**
+ * Mark some (or, with none named, all) of his unseen medals as shown. Only ever his own rows. A general
+ * medal is one wherever it is stored: an older launcher marks it in a mod, and the general list, which
+ * is what the player reads after updating, must not say it again.
+ */
 export async function markSeen(
     db: Db,
     userId: string,
@@ -444,16 +443,27 @@ export async function markSeen(
         `UPDATE player_achievements SET seen_at = datetime('now')
           WHERE user_id = ? AND mod_key = ? AND achievement_id = ? AND tier = ? AND seen_at IS NULL`,
     );
-    for (const i of items.slice(0, 50)) n += (await stmt.bind(userId, modKeyOf(i.mod), i.id, i.tier).run()).changes;
+    const everywhere = db.prepare(
+        `UPDATE player_achievements SET seen_at = datetime('now')
+          WHERE user_id = ? AND achievement_id = ? AND tier = ? AND seen_at IS NULL`,
+    );
+    for (const i of items.slice(0, 50)) {
+        const done = isGeneral(i.id)
+            ? await everywhere.bind(userId, i.id, i.tier).run()
+            : await stmt.bind(userId, modKeyOf(i.mod), i.id, i.tier).run();
+        n += done.changes;
+    }
     return n;
 }
 
-/** Operator: take a medal back. Keeps the row so it is not awarded again. */
+/** Operator: take a medal back. Keeps the row so it is not awarded again. A general one goes from the
+ * mods it was won in too, or an older launcher would go on showing it. */
 export async function revoke(db: Db, userId: string, modKey: string, id: string, tier: number): Promise<number> {
+    const key = modKeyOf(modKey);
     const r = await db.prepare(
         `UPDATE player_achievements SET revoked_at = datetime('now')
-          WHERE user_id = ? AND mod_key = ? AND achievement_id = ? AND tier = ? AND revoked_at IS NULL`,
-    ).bind(userId, modKeyOf(modKey), id, tier).run();
+          WHERE user_id = ? AND (mod_key = ? OR ?) AND achievement_id = ? AND tier = ? AND revoked_at IS NULL`,
+    ).bind(userId, key, key === GENERAL_KEY ? 1 : 0, id, tier).run();
     return r.changes;
 }
 

@@ -1,10 +1,12 @@
 /**
  * Achievements over REST (design 121 in the launcher repo).
  *
- * <p>`GET /users/:userId/achievements?mod=<key>` — one game's medals, with progress. Public like
- * the rest of a profile; a private rating hides them from everybody but their owner. Never a 404
- * for an unknown player (he simply has nothing), so a 404 here means "a server without
- * achievements", which is how the launcher knows to hide the section.</p>
+ * <p>`GET /users/:userId/achievements?general=1&mod=<key>` — one list's medals, with progress: the
+ * general ones (design 169), or with `mod` that mod's own. Public like the rest of a profile; a
+ * private rating hides them from everybody but their owner. Never a 404 for an unknown player (he
+ * simply has nothing), so a 404 here means "a server without achievements", which is how the launcher
+ * knows to hide the section. Without `general`, the answer is the one an older launcher knows: a
+ * mod's list with the general medals in it.</p>
  *
  * <p>`POST /me/achievements/seen` — the launcher showed these medals' celebration. Only ever the
  * caller's own rows. With no items, every unseen medal of his.</p>
@@ -19,10 +21,10 @@ import { Errors } from '../lib/errors';
 import { requireAuth } from '../middleware/auth';
 import { ipRateLimit, userRateLimit, Limits } from '../middleware/rateLimit';
 import { isRatingPrivate } from '../elo/ratingPrivacy';
-import { modKeyOf } from './catalog';
+import { GENERAL_KEY, modKeyOf } from './catalog';
 import { evaluate, modsOf } from './evaluate';
 import { evaluateAndAward, listEarned, loadEvalInput, markSeen } from './store';
-import { buildPayload } from './payload';
+import { buildLegacyPayload, buildPayload } from './payload';
 
 const USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -33,12 +35,16 @@ export function registerAchievementsRest(app: FastifyInstance, ctx: AppContext):
         const { userId } = req.params as { userId: string };
         if (!USER_ID.test(userId)) throw Errors.BadRequest('Unknown player.');
         const self = req.userId === userId;
-        const q = req.query as { mod?: unknown } | undefined;
+        const q = req.query as { mod?: unknown; general?: unknown } | undefined;
         const asked = typeof q?.mod === 'string' ? modKeyOf(q.mod.slice(0, 64)) : '';
+        const general = q?.general === '1';
 
         const ratingPrivate = isRatingPrivate(userId);
         if (ratingPrivate && !self) {
-            return buildPayload({ modKey: asked || 'wol', mods: [], progress: undefined, earned: [], self, ratingPrivate });
+            const nothing = { mods: [], progress: undefined, earned: [], self, ratingPrivate };
+            return general
+                ? buildPayload({ modKey: asked || GENERAL_KEY, ...nothing })
+                : buildLegacyPayload({ modKey: asked || 'wol', ...nothing });
         }
 
         let progress;
@@ -46,16 +52,20 @@ export function registerAchievementsRest(app: FastifyInstance, ctx: AppContext):
         if (self) {
             const r = await evaluateAndAward(ctx, userId);
             progress = r.progress;
-            mods = [...progress.keys()];
+            mods = [...progress.keys()].filter((k) => k !== GENERAL_KEY);
         } else {
             const input = await loadEvalInput(ctx.db, userId, Date.now());
             progress = evaluate(input);
             mods = modsOf(input);
         }
         const earned = await listEarned(ctx.db, userId);
-        const modKey = asked || mods[0] || earned[0]?.mod_key || 'wol';
         if (self) void reply.header('Cache-Control', 'private, no-store');
-        return buildPayload({ modKey, mods, progress: progress.get(modKey), earned, self, ratingPrivate });
+        if (general) {
+            const modKey = asked || GENERAL_KEY;
+            return buildPayload({ modKey, mods: [GENERAL_KEY, ...mods], progress: progress.get(modKey), earned, self, ratingPrivate });
+        }
+        const modKey = asked || mods[0] || earned.find((r) => r.mod_key !== GENERAL_KEY)?.mod_key || 'wol';
+        return buildLegacyPayload({ modKey, mods, progress, earned, self, ratingPrivate });
     });
 
     app.post('/me/achievements/seen', {

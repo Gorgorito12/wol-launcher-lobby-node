@@ -12,6 +12,7 @@ import type { AppContext } from '../context';
 import {
     awardNew, evaluateAndAward, listEarned, loadEvalInput, markSeen, revoke, resetAchievementsEpochForTests,
 } from './store';
+import { GENERAL_KEY } from './catalog';
 import { evaluate, modsOf } from './evaluate';
 import { buildPayload } from './payload';
 import { AchievementsBatcher, framesFor } from './hooks';
@@ -62,7 +63,7 @@ test('a won match writes its medals once; a second evaluation writes nothing', a
     addMatch(db);
     const first = await evaluateAndAward(ctxOf(db), 'me');
     const ids = first.awarded.map((a) => a.id).sort();
-    assert.deepEqual(ids, ['baptism_of_fire', 'first_blood']);
+    assert.deepEqual(ids, ['baptism_of_fire', 'first_blood', 'mod_first']);
     assert.ok(first.awarded.every((a) => !a.seen), 'a medal earned after the deploy waits to be shown');
     const second = await evaluateAndAward(ctxOf(db), 'me');
     assert.equal(second.awarded.length, 0);
@@ -76,14 +77,14 @@ test('THE_ONE_THAT_MATTERS: a medal survives the match being voided', async () =
     db.raw().prepare(`UPDATE match_participants SET result = 0.5 WHERE match_id = ?`).run(id);
     await evaluateAndAward(ctxOf(db), 'me');
     const left = (await listEarned(db, 'me')).map((r) => r.achievement_id).sort();
-    assert.deepEqual(left, ['baptism_of_fire', 'first_blood']);
+    assert.deepEqual(left, ['baptism_of_fire', 'first_blood', 'mod_first']);
 });
 
 test('a revoked medal is not given back', async () => {
     const db = freshDb();
     addMatch(db);
     await evaluateAndAward(ctxOf(db), 'me');
-    assert.equal(await revoke(db, 'me', 'wol', 'first_blood', 0), 1);
+    assert.equal(await revoke(db, 'me', GENERAL_KEY, 'first_blood', 0), 1);
     const again = await evaluateAndAward(ctxOf(db), 'me');
     assert.equal(again.awarded.length, 0);
     assert.ok(!(await listEarned(db, 'me')).some((r) => r.achievement_id === 'first_blood'));
@@ -121,7 +122,7 @@ test("a game's wins never count for another game", async () => {
     const db = freshDb();
     addMatch(db, { mod: 'wol' });
     await evaluateAndAward(ctxOf(db), 'me');
-    assert.ok((await listEarned(db, 'me')).every((r) => r.mod_key === 'wol'));
+    assert.deepEqual([...new Set((await listEarned(db, 'me')).map((r) => r.mod_key))].sort(), [GENERAL_KEY, 'wol']);
 });
 
 test('a report naming another mod than its room is credited to the room', async () => {
@@ -129,7 +130,7 @@ test('a report naming another mod than its room is credited to the room', async 
     const id = addMatch(db, { mod: 'aoe3-tad' });
     db.raw().prepare(`UPDATE matches SET mod_id = 'WOL' WHERE id = ?`).run(id);
     await evaluateAndAward(ctxOf(db), 'me');
-    assert.ok((await listEarned(db, 'me')).every((r) => r.mod_key === 'aoe3-tad'));
+    assert.deepEqual([...new Set((await listEarned(db, 'me')).map((r) => r.mod_key))].sort(), [GENERAL_KEY, 'aoe3-tad']);
 });
 
 test('deleting a match a medal points at does not throw', async () => {
@@ -138,7 +139,7 @@ test('deleting a match a medal points at does not throw', async () => {
     await evaluateAndAward(ctxOf(db), 'me');
     db.raw().prepare(`DELETE FROM match_participants WHERE match_id = ?`).run(id);
     db.raw().prepare(`DELETE FROM matches WHERE id = ?`).run(id);
-    assert.equal((await listEarned(db, 'me')).length, 2);
+    assert.equal((await listEarned(db, 'me')).length, 3);
 });
 
 test('a private rating hides every medal from others, and nothing from him', async () => {
@@ -148,12 +149,13 @@ test('a private rating hides every medal from others, and nothing from him', asy
     const input = await loadEvalInput(db, 'me', Date.now());
     const progress = evaluate(input);
     const earned = await listEarned(db, 'me');
-    const other = buildPayload({ modKey: 'wol', mods: modsOf(input), progress: progress.get('wol'), earned, self: false, ratingPrivate: true });
-    assert.deepEqual(Object.keys(other).sort(), ['hidden', 'mod', 'total']);
-    const own = buildPayload({ modKey: 'wol', mods: modsOf(input), progress: progress.get('wol'), earned, self: true, ratingPrivate: true });
-    assert.equal(own.earned, 2);
-    assert.equal(own.total, 101);
-    assert.equal(own.unseen!.length, 2);
+    for (const modKey of [GENERAL_KEY, 'wol']) {
+        const of = { modKey, mods: modsOf(input), progress: progress.get(modKey), earned, ratingPrivate: true };
+        assert.deepEqual(Object.keys(buildPayload({ ...of, self: false })).sort(), ['hidden', 'mod', 'total']);
+        const own = buildPayload({ ...of, self: true });
+        assert.deepEqual([own.earned, own.total], modKey === GENERAL_KEY ? [2, 67] : [1, 39]);
+        assert.equal(own.unseen!.length, 3, 'the notice is about every list');
+    }
 });
 
 test('to others: no unseen, and no rating number on the ELO medals', () => {
@@ -161,27 +163,27 @@ test('to others: no unseen, and no rating number on the ELO medals', () => {
         def: { id: 'contender', icon: 'climb', metal: 'b' as const, name: 'Contender', condition: '', rule: { kind: 'elo' as const, ladder: 'default' as const, goal: 1600 } },
         earned: [], value: 1584, goal: 1600,
     }]]);
-    const other = buildPayload({ modKey: 'wol', mods: ['wol'], progress, earned: [], self: false, ratingPrivate: false });
+    const other = buildPayload({ modKey: GENERAL_KEY, mods: ['wol'], progress, earned: [], self: false, ratingPrivate: false });
     const item = other.groups!.flatMap((g) => g.items).find((i) => i.id === 'contender')!;
     assert.equal(item.value, undefined);
     assert.equal(item.goal, 1600);
     assert.equal(other.unseen, undefined);
-    const own = buildPayload({ modKey: 'wol', mods: ['wol'], progress, earned: [], self: true, ratingPrivate: false });
+    const own = buildPayload({ modKey: GENERAL_KEY, mods: ['wol'], progress, earned: [], self: true, ratingPrivate: false });
     assert.equal(own.groups!.flatMap((g) => g.items).find((i) => i.id === 'contender')!.value, 1584);
 });
 
-test('only unseen medals become a frame, one per game', () => {
+test('only unseen medals become a frame, one per list', () => {
     const frames = framesFor([
-        { modKey: 'wol', id: 'first_blood', tier: 0, earnedAt: '2026-11-21 10:00:00', seen: false },
-        { modKey: 'wol', id: 'veteran', tier: 0, earnedAt: '2026-11-21 10:00:00', seen: true },
+        { modKey: GENERAL_KEY, id: 'first_blood', tier: 0, earnedAt: '2026-11-21 10:00:00', seen: false },
+        { modKey: GENERAL_KEY, id: 'veteran', tier: 0, earnedAt: '2026-11-21 10:00:00', seen: true },
         { modKey: 'aoe3-tad', id: 'mirror', tier: 0, earnedAt: '2026-11-21 10:00:00', seen: false },
-    ], new Map([['wol', 7]]));
+    ], new Map([[GENERAL_KEY, 7]]));
     assert.equal(frames.length, 2);
-    const wol = frames.find((f) => f.mod === 'wol')!;
-    assert.deepEqual(wol.items.map((i) => i.id), ['first_blood']);
-    assert.equal(wol.earned, 7);
-    assert.equal(wol.total, 101);
-    assert.equal(wol.items[0]!.earned_at, '2026-11-21T10:00:00Z');
+    const general = frames.find((f) => f.mod === GENERAL_KEY)!;
+    assert.deepEqual(general.items.map((i) => i.id), ['first_blood']);
+    assert.equal(general.earned, 7);
+    assert.equal(general.total, 67);
+    assert.equal(general.items[0]!.earned_at, '2026-11-21T10:00:00Z');
 });
 
 test('a burst of notes is one evaluation', async () => {
@@ -363,7 +365,7 @@ test('the stored medals reach the evaluation, revoked ones left out', async () =
     const db = freshDb();
     addMatch(db);
     await evaluateAndAward(ctxOf(db), 'me');
-    await revoke(db, 'me', 'wol', 'first_blood', 0);
+    await revoke(db, 'me', GENERAL_KEY, 'first_blood', 0);
     const input = await loadEvalInput(db, 'me', Date.now());
-    assert.deepEqual(input.held, { wol: ['baptism_of_fire|0'] });
+    assert.deepEqual(input.held, { [GENERAL_KEY]: ['baptism_of_fire|0'], wol: ['mod_first|0'] });
 });

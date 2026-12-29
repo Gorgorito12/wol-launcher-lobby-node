@@ -1795,11 +1795,14 @@ function usage(): void {
   alerts:list [--all] [--kind K]            open operator alerts (farm streaks, short matches)
   alerts:ack <id>                           close one
   alerts:scan [--days 30]                   look for both patterns in the history; writes nothing
+  migrations:try                            what the next restart would do to the database: the
+                                            pending migrations, applied to a copy of it
   achievements:backfill [--mod K]           give every player the medals his history already
                                             earned, written as seen; the dry run also lists
                                             civilizations and maps the catalogue does not know
   achievements:revoke <player> <mod> <id> [--tier N]
-                                            take one medal back (it is not given again)
+                                            take one medal back (it is not given again); in both,
+                                            the mod "general" is the list that adds up every mod
   highlights:show [YYYY-MM]                 a month's highlights and its Discord text
   highlights:post [YYYY-MM] [--force]       post them to the highlights webhook
   replay:selftest                           upload, read and delete a tiny test object in the
@@ -1834,7 +1837,7 @@ const KNOWN = new Set([
     'player:ban', 'player:unban', 'player:unstick',
     'refunds:list', 'alerts:list', 'alerts:ack', 'alerts:scan',
     'highlights:show', 'highlights:post',
-    'replay:selftest', 'replay:attach',
+    'replay:selftest', 'replay:attach', 'migrations:try',
     ...tourn.TOURNAMENT_COMMANDS,
     ...achv.ACHIEVEMENT_COMMANDS,
 ]);
@@ -1865,6 +1868,9 @@ async function main(): Promise<void> {
     if (COMMAND === 'player:unban' && ARGV.includes('--revoke-refunds')) return cmdPlayerUnbanRevoke(dbPath);
     if (COMMAND === 'highlights:post') return cmdHighlightsPost(dbPath);
     if (COMMAND === 'replay:attach') return cmdReplayAttach(dbPath);
+    if (COMMAND === 'migrations:try') {
+        return withSnapshot(dbPath, (copy) => achv.cmdMigrationsTry(copy, join(process.cwd(), 'migrations'), pad));
+    }
 
     const db = new Db(dbPath);
     try {

@@ -1,10 +1,15 @@
 /**
  * The achievements (design 121 "Logros"): which medals exist, in which game, and what each asks.
  *
- * <p><b>Counted per game.</b> Every medal is earned by a match (or tournament) OF THAT GAME, keyed
- * by the room's mod id lowercased ({@link modKeyOf}). The Asian Dynasties ({@link TAD_KEY}) and Wars
- * of Liberty ({@link WOL_SET}: the general medals plus its continents, its historical wars and the
- * medals added on 2026-12-21) have sets of their own; every other mod uses the {@link GENERAL_SET}.</p>
+ * <p><b>Two kinds of list (design 169).</b> A medal that asks for a civilization, a map or a rule of
+ * the room belongs to a mod, and only the matches of that mod earn it, keyed by the room's mod id
+ * lowercased ({@link modKeyOf}). Every other medal is general: held once, under {@link GENERAL_KEY},
+ * with the matches of every mod added up. {@link catalogFor} answers for both.</p>
+ *
+ * <p><b>The lists of before are still here</b> ({@link legacyCatalogFor}): a launcher that does not
+ * know the general list goes on being sent the 101, 61 and 59 it always was. They are also what the
+ * new lists are made from, so a medal is written once: The Asian Dynasties ({@link TAD_KEY}) and Wars
+ * of Liberty ({@link WOL_SET}) have sets of their own; every other mod uses the {@link GENERAL_SET}.</p>
  *
  * <p><b>This is data.</b> The evaluator (evaluate.ts) knows the KINDS below and nothing about
  * individual medals, so moving a medal to another metal, changing a goal or reordering a group is
@@ -75,6 +80,7 @@ export type AchievementKind =
     | { kind: 'tournaments_in_a_row'; goal: number }
     | { kind: 'month_highlight' }
     | { kind: 'whole_group' }
+    | { kind: 'whole_mod' }
     | { kind: 'every_group' };
 
 export interface AchievementDef {
@@ -104,6 +110,9 @@ export type MapList = 'tad_asian' | 'tad_americas';
 export const PROMOTION_TIERS = ['colonial', 'fortress', 'industrial', 'imperial', 'sovereign'] as const;
 
 export const TAD_KEY = 'aoe3-tad';
+
+/** What the general medals are held under. It is no mod's id: a room that claims it counts for nothing. */
+export const GENERAL_KEY = '*';
 
 /** The room's mod id as the medals key it: trimmed and lowercased. */
 export function modKeyOf(modId: string | null | undefined): string {
@@ -548,37 +557,94 @@ export function mapKey(name: string | null | undefined): string {
     return MAP_ALIASES[raw] ?? raw;
 }
 
-/** The groups a game's medals come in, with "Citizen of the World" only where the civ list is known. */
-export function catalogFor(modKey: string): readonly AchievementGroup[] {
+/** {@link GENERAL_SET} for a mod whose civilizations are not listed: without "Citizen of the World". */
+const PLAIN_SET: readonly AchievementGroup[] = GENERAL_SET.map((g) => g.id !== 'civs_maps'
+    ? g
+    : { ...g, items: g.items.filter((i) => i.rule.kind !== 'every_civ_win') });
+
+/** The groups of a mod as every launcher was sent them before design 169: the general medals in each. */
+export function legacyCatalogFor(modKey: string): readonly AchievementGroup[] {
     if (modKey === TAD_KEY) return TAD_SET;
     if (modKey === 'wol') return WOL_SET;
-    if (CIV_LISTS[modKey]) return GENERAL_SET;
-    return GENERAL_SET.map((g) => g.id !== 'civs_maps'
-        ? g
-        : { ...g, items: g.items.filter((i) => i.rule.kind !== 'every_civ_win') });
+    return CIV_LISTS[modKey] ? GENERAL_SET : PLAIN_SET;
 }
 
-/** How many medals a game has: one per achievement, five for Promotion. */
-export function medalCount(modKey: string): number {
+/** What a medal asks decides whose it is: these ask for a civilization, a map or a rule of the room. */
+const OF_A_MOD: ReadonlySet<AchievementKind['kind']> = new Set<AchievementKind['kind']>([
+    'distinct_civ_wins', 'every_civ_win', 'same_civ_wins', 'family_civ_wins', 'matchup_win', 'mirror_win', 'civ_set_wins',
+    'civs_with_wins', 'distinct_maps_played', 'map_list_wins', 'distinct_maps_won', 'same_map_wins', 'rules_win', 'whole_group',
+]);
+
+const only = (set: readonly AchievementGroup[], ofAMod: boolean): AchievementGroup[] => set
+    .map((g) => ({ ...g, items: g.items.filter((i) => OF_A_MOD.has(i.rule.kind) === ofAMod) }))
+    .filter((g) => g.items.length > 0);
+
+/** The general medals. Wars of Liberty's set holds every one of them. */
+const GENERAL_LIST: readonly AchievementGroup[] = (() => {
+    const groups = only(WOL_SET, false);
+    // The one general medal of its group: the rest of "Rivalries" is about civilizations and maps.
+    const [acquaintances] = groups.find((g) => g.id === 'rivalries')!.items;
+    return groups.filter((g) => g.id !== 'rivalries').map((g) => ({
+        ...g,
+        items: g.items.flatMap((i) => i.rule.kind === 'collector' ? [{ ...i, condition: 'Earn three in four of the general medals' }]
+            : i.id === 'cosmopolitan' ? [i, acquaintances!] : [i]),
+    }));
+})();
+
+/** The four every mod opens with (design 169), and the one that closes its feats. */
+const THIS_MOD: AchievementGroup = {
+    id: 'this_mod', enamel: 0, name: 'In this mod', items: [
+        a('mod_first', 'flag', 'b', 'Newcomer', 'Play your first match in this mod', { kind: 'played', goal: 1 }),
+        a('mod_regular', 'shield', 'b', 'House Regular', 'Play 25 matches in this mod', { kind: 'played', goal: 25 }),
+        a('mod_banner', 'sword', 's', 'A Banner of Your Own', 'Win 25 matches in this mod', { kind: 'won', goal: 25 }),
+        a('mod_soul', 'star', 'g', 'Soul of the Mod', 'Play 100 matches in this mod', { kind: 'played', goal: 100 }),
+    ],
+};
+const MOD_COMPLETE = a('mod_complete', 'crown', 'p', 'Complete Collection', 'Earn every other medal of this mod', { kind: 'whole_mod' });
+
+const MOD_LISTS: ReadonlyMap<readonly AchievementGroup[], readonly AchievementGroup[]> = new Map(
+    [TAD_SET, WOL_SET, GENERAL_SET, PLAIN_SET].map((set) => [set, [
+        THIS_MOD,
+        ...only(set, true).map((g) => g.id === 'feats' ? { ...g, items: [...g.items, MOD_COMPLETE] } : g),
+    ]]),
+);
+
+/** The groups of a list: the general one ({@link GENERAL_KEY}), or a mod's own medals. */
+export function catalogFor(modKey: string): readonly AchievementGroup[] {
+    return modKey === GENERAL_KEY ? GENERAL_LIST : MOD_LISTS.get(legacyCatalogFor(modKey))!;
+}
+
+/** How many medals are in these groups: one per achievement, five for Promotion. */
+export function medalsIn(groups: readonly AchievementGroup[]): number {
     let n = 0;
-    for (const g of catalogFor(modKey)) for (const i of g.items) n += i.rule.kind === 'promotion' ? PROMOTION_TIERS.length : 1;
+    for (const g of groups) for (const i of g.items) n += i.rule.kind === 'promotion' ? PROMOTION_TIERS.length : 1;
     return n;
 }
 
-/** How many of a game's other medals "Living Legend" asks: the share of all of them but itself, rounded up. */
+/** How many medals a list has. */
+export function medalCount(modKey: string): number {
+    return medalsIn(catalogFor(modKey));
+}
+
+/** How many of a list's other medals "Living Legend" asks: the share of all of them but itself, rounded up. */
 export function collectorGoal(modKey: string, share = 0.75): number {
     return Math.ceil(share * (medalCount(modKey) - 1));
 }
 
-/** One achievement of a game with the group it sits in, or null when the game has no such medal. */
-export function defOf(modKey: string, id: string): { def: AchievementDef; group: AchievementGroup } | null {
-    for (const group of catalogFor(modKey)) {
+/** One achievement with the group it sits in, or null when these groups have no such medal. */
+export function defIn(groups: readonly AchievementGroup[], id: string): { def: AchievementDef; group: AchievementGroup } | null {
+    for (const group of groups) {
         for (const def of group.items) if (def.id === id) return { def, group };
     }
     return null;
 }
 
-/** Every achievement of a game, flat, in catalogue order. */
+/** Whether a medal is held once for every mod. */
+export function isGeneral(id: string): boolean {
+    return defIn(GENERAL_LIST, id) !== null;
+}
+
+/** Every achievement of a list, flat, in catalogue order. */
 export function allOf(modKey: string): AchievementDef[] {
     return catalogFor(modKey).flatMap((g) => g.items);
 }

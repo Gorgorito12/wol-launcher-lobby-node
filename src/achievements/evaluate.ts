@@ -1,19 +1,18 @@
 /**
- * The medals a player's history satisfies, game by game. Pure: store.ts loads the rows, this
- * decides, the store writes.
+ * The medals a player's history satisfies: the general list, with the matches of every mod, and the
+ * list of each mod with its own. Pure: store.ts loads the rows, this decides, the store writes.
  *
  * <p><b>Idempotent by construction.</b> Every counter is re-derived from the stored matches each
  * time, and the writer only ever INSERT OR IGNOREs, so running this twice, or after a late rating,
  * a civilization filled in, or a whole ladder replay, hands out nothing twice. It never takes a
  * medal back: a medal that stopped being satisfied (a voided match) stays where it was written.</p>
  *
- * <p><b>Per game on one ladder.</b> There is one 1v1 ladder and one team ladder for all mods, so a
- * ladder fact counts for the game of the match that produced it: the rating a player reached
- * after WINNING a rated match of this game, the placement finished in a match of this game, the
- * age held after his latest rated match — which is in some game.</p>
+ * <p><b>Each list is counted on its own.</b> The cap of wins a day against one side, and a streak,
+ * are of the list being read: in the general one, a loss in a mod breaks a streak won in another.
+ * The ladders are one for all mods, so every medal about them is general.</p>
  */
 import {
-    allOf, catalogFor, civKey, collectorGoal, mapKey, CIV_LISTS, MAP_LISTS, PROMOTION_TIERS, TAD_FAMILIES,
+    allOf, catalogFor, civKey, collectorGoal, mapKey, CIV_LISTS, GENERAL_KEY, MAP_LISTS, PROMOTION_TIERS, TAD_FAMILIES,
     type AchievementDef, type CivFamily, type Ladder,
 } from './catalog';
 import {
@@ -132,11 +131,12 @@ export interface ItemProgress {
 
 export type ModProgress = Map<string, ItemProgress>;
 
-/** The games this player has anything in, most played first, ties by the latest match. */
+/** The mods this player has anything in, most played first, ties by the latest match. A room's mod id is
+ * free text, so one that names itself {@link GENERAL_KEY} is no mod at all. */
 export function modsOf(input: EvalInput): string[] {
     const count = new Map<string, { n: number; last: number }>();
     const bump = (k: string, at: number, by: number) => {
-        if (!k) return;
+        if (!k || k === GENERAL_KEY) return;
         const c = count.get(k) ?? { n: 0, last: 0 };
         c.n += by;
         c.last = Math.max(c.last, at);
@@ -237,31 +237,16 @@ class PerKeyCounter {
     }
 }
 
-/**
- * The progress of every medal of every game the player has played, plus the game his current
- * ladder places belong to.
- */
+/** The progress of every medal: the general list first, then every mod the player has played. */
 export function evaluate(input: EvalInput): Map<string, ModProgress> {
-    const out = new Map<string, ModProgress>();
     const ordinals = ladderOrdinals(input.matches);
-
-    // Which game his place on each ladder belongs to: the game of his latest rated match on it.
-    const positionMod: Partial<Record<Ladder, string>> = {};
-    for (const m of input.matches) if (m.rated === 1) positionMod[m.ratingMode] = m.modKey;
-
-    for (const modKey of modsOf(input)) {
-        out.set(modKey, evaluateMod(input, modKey, ordinals, positionMod));
-    }
-    return out;
+    return new Map([GENERAL_KEY, ...modsOf(input)].map((k) => [k, evaluateList(input, k, ordinals)]));
 }
 
-function evaluateMod(
-    input: EvalInput,
-    modKey: string,
-    ordinals: Map<string, number>,
-    positionMod: Partial<Record<Ladder, string>>,
-): ModProgress {
-    const rows = input.matches.filter((m) => m.modKey === modKey && isCountable(m));
+function evaluateList(input: EvalInput, modKey: string, ordinals: Map<string, number>): ModProgress {
+    /** Whether something that happened in this mod counts for the list. */
+    const ours = (k: string): boolean => modKey === GENERAL_KEY ? k !== '' && k !== GENERAL_KEY : k === modKey;
+    const rows = input.matches.filter((m) => ours(m.modKey) && isCountable(m));
 
     // Which wins count: the ELO's own discount, then at most N a day against one opposing side.
     const perRivalDay = new Map<string, number>();
@@ -283,8 +268,8 @@ function evaluateMod(
     for (const def of allOf(modKey)) {
         progress.set(def.id, itemFor(def));
     }
-    // The medals about other medals, each kind after the ones it may count: "Historian", then
-    // "Polymath", then "Living Legend". They count what is earned now or was stored before (a medal
+    // The medals about other medals, each kind after the ones it may count: "Historian", then "Complete
+    // Collection", "Polymath" and "Living Legend". They count what is earned now or was stored before (a medal
     // is never lost, so one the history no longer satisfies still counts), and never themselves.
     const groups = catalogFor(modKey);
     const holds = (id: string): Earned | null | undefined => {
@@ -307,6 +292,9 @@ function evaluateMod(
         for (const def of g.items) {
             if (def.rule.kind === 'whole_group') completed(def, g.items.filter((i) => i.id !== def.id).map((i) => holds(i.id)));
         }
+    }
+    for (const def of allOf(modKey)) {
+        if (def.rule.kind === 'whole_mod') completed(def, allOf(modKey).filter((i) => i.id !== def.id).map((i) => holds(i.id)));
     }
     for (const g of groups) {
         for (const def of g.items) {
@@ -401,6 +389,7 @@ function evaluateMod(
                 return { def, earned: once(at), ...goalOf(best, r.goal) };
             }
             case 'whole_group':
+            case 'whole_mod':
             case 'every_group':
             case 'collector':
                 return { def, earned: [] }; // decided after every other medal, above
@@ -448,28 +437,27 @@ function evaluateMod(
                 return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
             }
             case 'perfect_placement': {
-                // Placement is one run on the ladder, across the games: the medal belongs to the game
-                // that finished it, like Graduate. A win the ELO discounted is not a perfect one.
+                // Placement is one run on the ladder. A win the ELO discounted is not a perfect one.
                 const required = placementRequired(r.ladder);
                 const first = input.matches.filter((m) => m.rated === 1 && m.ratingMode === r.ladder).slice(0, required);
                 const last = first[required - 1];
-                const perfect = !!last && last.modKey === modKey
+                const perfect = !!last && ours(last.modKey)
                     && first.every((m) => m.result >= WIN_AT && eloAllowsMedal(m.rated, m.eloFactor));
                 return { def, earned: perfect ? [{ tier: 0, atMs: last.atMs, matchId: last.matchId }] : [] };
             }
             case 'the_return': {
-                // Without playing ANYTHING, in any game: a casual match in between is playing.
+                // Without playing ANYTHING: a casual match in between is playing.
                 let last: number | null = null;
                 let at: Earned | null = null;
                 for (const m of input.matches) {
-                    if (at === null && last !== null && m.modKey === modKey && m.rated === 1 && isWin(m)
+                    if (at === null && last !== null && ours(m.modKey) && m.rated === 1 && isWin(m)
                         && m.atMs - last >= r.idleDays * DAY_MS) at = { tier: 0, atMs: m.atMs, matchId: m.matchId };
                     last = m.atMs;
                 }
                 return { def, earned: once(at) };
             }
             case 'big_tournament': {
-                const t = (input.tournamentsPlayed ?? []).find((e) => e.modKey === modKey && (e.players ?? 0) >= r.players);
+                const t = (input.tournamentsPlayed ?? []).find((e) => ours(e.modKey) && (e.players ?? 0) >= r.players);
                 return { def, earned: t ? [{ tier: 0, atMs: t.atMs, tournamentId: t.tournamentId }] : [] };
             }
             case 'every_round_won':
@@ -477,7 +465,7 @@ function evaluateMod(
                 // In the order they finished; one he played and did not win breaks the run.
                 const goal = r.kind === 'every_round_won' ? 1 : r.goal;
                 const done = (input.tournamentsPlayed ?? [])
-                    .filter((e) => e.modKey === modKey && e.finishedAtMs !== undefined)
+                    .filter((e) => ours(e.modKey) && e.finishedAtMs !== undefined)
                     .sort((x, y) => x.finishedAtMs! - y.finishedAtMs!);
                 let run = 0;
                 let at: Earned | null = null;
@@ -488,7 +476,7 @@ function evaluateMod(
                 return { def, earned: once(at) };
             }
             case 'month_highlight': {
-                const e = (input.highlightOf ?? []).find((x) => x.modKey === modKey);
+                const e = (input.highlightOf ?? []).find((x) => ours(x.modKey));
                 return { def, earned: e ? [{ tier: 0, atMs: e.atMs }] : [] };
             }
             case 'win_streak': {
@@ -533,7 +521,6 @@ function evaluateMod(
             case 'promotion': {
                 let tier = 0;
                 for (const ladder of ['default', 'team'] as const) {
-                    if (positionMod[ladder] !== modKey) continue;
                     const p = input.position?.[ladder];
                     if (!p || !(p.rank >= 1) || p.size < MIN_LADDER_FOR_POSITION_MEDALS) continue;
                     tier = Math.max(tier, PROMOTION_TIERS.indexOf(ageFor(p.rating)) + 1);
@@ -546,7 +533,6 @@ function evaluateMod(
                 const places = r.places ?? 3;
                 let top = false;
                 for (const ladder of ['default', 'team'] as const) {
-                    if (positionMod[ladder] !== modKey) continue;
                     const p = input.position?.[ladder];
                     if (p && p.rank >= 1 && p.rank <= places && p.size >= MIN_LADDER_FOR_POSITION_MEDALS) top = true;
                 }
@@ -641,7 +627,7 @@ function evaluateMod(
                 return { def, earned: once(c.at), ...goalOf(c.seen.size, r.goal) };
             }
             case 'host': {
-                const mine = input.hostedRooms.filter((e) => e.modKey === modKey);
+                const mine = input.hostedRooms.filter((e) => ours(e.modKey));
                 const hit = mine.length >= r.goal ? mine[r.goal - 1]! : null;
                 return {
                     def,
@@ -693,7 +679,7 @@ function evaluateMod(
                     : r.kind === 'organiser' ? input.organiserOf
                         : r.kind === 'finalist' ? input.finalistOf ?? []
                             : input.tournamentsPlayed ?? [];
-                const list = source.filter((e) => e.modKey === modKey);
+                const list = source.filter((e) => ours(e.modKey));
                 const goal = r.kind === 'champion' || r.kind === 'organiser' ? r.goal ?? 1 : 1;
                 const hit = list[goal - 1];
                 return {
@@ -711,7 +697,7 @@ function goalOf(value: number, goal: number): { value?: number; goal?: number } 
     return goal > 1 ? { value: Math.min(value, goal), goal } : {};
 }
 
-/** Every medal the catalogue holds for a game, as (id, tier) pairs, for the counts. */
+/** Every medal a list holds, as (id, tier) pairs, for the counts. */
 export function medalSlots(modKey: string): Array<{ id: string; tier: number }> {
     const out: Array<{ id: string; tier: number }> = [];
     for (const g of catalogFor(modKey)) {
