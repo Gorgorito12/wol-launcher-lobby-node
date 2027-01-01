@@ -18,9 +18,9 @@ import type { AppContext } from '../context';
 import { cmdAchievementsRevoke, cmdMigrationsTry } from '../../scripts/adminAchievements';
 import { GENERAL_KEY } from './catalog';
 import { evaluateAndPush, type AchievementUnlockedFrame } from './hooks';
-import type { AchievementsPayload } from './payload';
+import { buildPayload, type AchievementsPayload } from './payload';
 import { registerAchievementsRest } from './rest';
-import { ACHIEVEMENTS_MIGRATION, evaluateAndAward, listEarned, markSeen, resetAchievementsEpochForTests } from './store';
+import { ACHIEVEMENTS_MIGRATION, evaluateAndAward, listEarned, markSeen, medalMatches, resetAchievementsEpochForTests } from './store';
 
 function freshDb(migrations = 'migrations'): Db {
     resetAchievementsEpochForTests();
@@ -258,4 +258,72 @@ test('migrations:try says how many medals become general, and that none of befor
     assert.match(said, /Won in more than one mod, now one: 1, of 1 players/);
     assert.match(said, /changed or are missing: 0\n/);
     assert.match(await attempt(), /Nothing to apply/);
+});
+
+// ---------------------------------------------------------------- the match a medal was won in (design 169 C)
+
+const medal = (p: AchievementsPayload, id: string) => p.groups!.flatMap((g) => g.items).find((i) => i.id === id)!;
+
+test('a medal says the match it was won in: the map, and against whom', async () => {
+    const db = freshDb();
+    play(db, 'wol');
+    const id = `m${seq}`;
+    db.raw().prepare(`UPDATE matches SET map_name = 'ESOC Arizona' WHERE id = ?`).run(id);
+    for (const viewer of ['me', 'rival']) {
+        const p = await reader(db, viewer)('?general=1');
+        assert.deepEqual(medal(p, 'baptism_of_fire').match, { id, map: 'ESOC Arizona', against: ['rival'] });
+        assert.equal('match' in medal(p, 'veteran'), false, 'one not won says nothing');
+    }
+    db.raw().prepare(`UPDATE matches SET map_name = NULL WHERE id = ?`).run(id);
+    assert.deepEqual(medal(await reader(db)('?general=1'), 'baptism_of_fire').match, { id, against: ['rival'] });
+    // An installed launcher asks for the list it knows, and gets exactly what it did.
+    assert.equal(JSON.stringify(await reader(db)('')).includes('"match"'), false);
+});
+
+test('without its match, or with it gone, a medal says only when', async () => {
+    const db = freshDb();
+    play(db, 'wol');
+    await reader(db)('?general=1');
+    const read = reader(db, 'rival');
+    db.raw().prepare('UPDATE player_achievements SET match_id = NULL').run();
+    assert.equal('match' in medal(await read('?general=1'), 'baptism_of_fire'), false);
+    db.raw().pragma('foreign_keys = OFF');
+    db.raw().prepare(`UPDATE player_achievements SET match_id = 'gone'`).run();
+    const item = medal(await read('?general=1'), 'baptism_of_fire');
+    assert.ok(item.earned_at);
+    assert.equal('match' in item, false);
+});
+
+test('each rank of a medal by ranks says its own match, and a team match who was on each side', async () => {
+    const db = freshDb();
+    play(db, 'wol', 2);
+    const [one, two] = [`m${seq - 1}`, `m${seq}`];
+    const raw = db.raw();
+    for (const id of ['val', 'kai', 'tor']) {
+        raw.prepare('INSERT INTO users (id, discord_id, discord_username, display_name) VALUES (?, ?, ?, ?)').run(id, `dc-${id}`, id, id);
+    }
+    raw.prepare(`DELETE FROM match_participants WHERE match_id = ? AND user_id = 'rival'`).run(two);
+    const add = raw.prepare('INSERT INTO match_participants (match_id, user_id, team, result) VALUES (?, ?, ?, 0)');
+    add.run(two, 'val', 0); add.run(two, 'tor', 1); add.run(two, 'kai', 1);
+    const tier = raw.prepare(`INSERT INTO player_achievements (user_id, mod_key, achievement_id, tier, earned_at, match_id) VALUES ('me', ?, 'promotion', ?, '2026-12-01 10:00:00', ?)`);
+    tier.run(GENERAL_KEY, 1, one); tier.run(GENERAL_KEY, 2, two);
+    const read = reader(db, 'rival');
+    const tiers = medal(await read('?general=1'), 'promotion').tiers!;
+    assert.deepEqual(tiers[0]!.match, { id: one, against: ['rival'] });
+    assert.deepEqual(tiers[1]!.match, { id: two, with: ['val'], against: ['kai', 'tor'] });
+    assert.equal('match' in tiers[2]!, false);
+    // Sides nobody stored are not guessed.
+    raw.prepare('UPDATE match_participants SET team = 0 WHERE match_id = ?').run(two);
+    assert.deepEqual(medal(await read('?general=1'), 'promotion').tiers![1]!.match, { id: two });
+});
+
+test('a private rating hides the matches with the medals', async () => {
+    const db = freshDb();
+    play(db, 'wol');
+    await evaluateAndAward({ db, kv: new KvStore(db) } as unknown as AppContext, 'me').catch(() => undefined);
+    const hidden = buildPayload({
+        modKey: GENERAL_KEY, mods: [], progress: undefined, earned: await listEarned(db, 'me'), self: false, ratingPrivate: true,
+        matches: await medalMatches(db, 'me', await listEarned(db, 'me')),
+    });
+    assert.deepEqual(Object.keys(hidden).sort(), ['hidden', 'mod', 'total']);
 });

@@ -23,7 +23,7 @@ import { ipRateLimit, userRateLimit, Limits } from '../middleware/rateLimit';
 import { isRatingPrivate } from '../elo/ratingPrivacy';
 import { GENERAL_KEY, modKeyOf } from './catalog';
 import { evaluate, modsOf } from './evaluate';
-import { evaluateAndAward, listEarned, loadEvalInput, markSeen } from './store';
+import { evaluateAndAward, listEarned, loadEvalInput, markSeen, medalMatches } from './store';
 import { buildLegacyPayload, buildPayload } from './payload';
 
 const USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -62,7 +62,10 @@ export function registerAchievementsRest(app: FastifyInstance, ctx: AppContext):
         if (self) void reply.header('Cache-Control', 'private, no-store');
         if (general) {
             const modKey = asked || GENERAL_KEY;
-            return buildPayload({ modKey, mods: [GENERAL_KEY, ...mods], progress: progress.get(modKey), earned, self, ratingPrivate });
+            const matches = await medalMatches(ctx.db, userId, earned.filter((r) => r.mod_key === modKey));
+            return buildPayload({
+                modKey, mods: [GENERAL_KEY, ...mods], progress: progress.get(modKey), earned, self, ratingPrivate, matches,
+            });
         }
         const modKey = asked || mods[0] || earned.find((r) => r.mod_key !== GENERAL_KEY)?.mod_key || 'wol';
         return buildLegacyPayload({ modKey, mods, progress, earned, self, ratingPrivate });

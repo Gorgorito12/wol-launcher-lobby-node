@@ -16,6 +16,7 @@ import {
 } from './evaluate';
 import { HIGHLIGHT_SETTLE_MS, MEDAL_MIN_DURATION_SECONDS, TOURNAMENT_MIN_PLAYED } from './rules';
 import { placementRequired } from '../elo/placement';
+import type { MedalMatch } from './payload';
 
 /**
  * The migration whose day decides what is news: what was won with matches before it is born seen. The
@@ -419,6 +420,42 @@ export async function listEarned(db: Db, userId: string): Promise<EarnedRow[]> {
           ORDER BY earned_at ASC, achievement_id ASC, tier ASC`,
     ).bind(userId).all<EarnedRow>();
     return rows.results ?? [];
+}
+
+/**
+ * The matches these medals were won in, by id: the map and who was there, all of it in his public
+ * history already. One query for the whole list. A match that is gone, or that he is not in, is not here.
+ */
+export async function medalMatches(db: Db, userId: string, earned: readonly EarnedRow[]): Promise<Map<string, MedalMatch>> {
+    const ids = [...new Set(earned.flatMap((r) => (r.match_id ? [r.match_id] : [])))];
+    const out = new Map<string, MedalMatch>();
+    if (ids.length === 0) return out;
+    const { results } = await db.prepare(
+        `SELECT m.id, m.map_name, me.team AS my_team, p.team, u.display_name AS name
+           FROM json_each(?) j
+           JOIN matches m ON m.id = j.value
+           JOIN match_participants me ON me.match_id = m.id AND me.user_id = ?
+           LEFT JOIN match_participants p ON p.match_id = m.id AND p.user_id <> me.user_id
+           LEFT JOIN users u ON u.id = p.user_id
+          ORDER BY m.id, p.team, u.display_name COLLATE NOCASE`,
+    ).bind(JSON.stringify(ids), userId)
+        .all<{ id: string; map_name: string | null; my_team: number | null; team: number | null; name: string | null }>();
+    const rowsOf = new Map<string, typeof results>();
+    for (const r of results) rowsOf.set(r.id, [...(rowsOf.get(r.id) ?? []), r]);
+    for (const [id, rows] of rowsOf) {
+        const match: MedalMatch = { id };
+        const map = rows[0]!.map_name?.trim();
+        if (map) match.map = map;
+        const others = rows.filter((r) => r.name);
+        // A 1v1 stores no side. With more than two, a side nobody stored is not guessed.
+        if (rows.length === 1) { if (others.length) match.against = [others[0]!.name!]; }
+        else if (new Set(rows.map((r) => r.team).concat(rows[0]!.my_team)).size === 2 && rows.every((r) => r.team !== null && r.my_team !== null)) {
+            match.with = others.filter((r) => r.team === r.my_team).map((r) => r.name!);
+            match.against = others.filter((r) => r.team !== r.my_team).map((r) => r.name!);
+        }
+        out.set(id, match);
+    }
+    return out;
 }
 
 /**

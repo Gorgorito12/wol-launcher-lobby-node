@@ -1948,7 +1948,7 @@ export function registerMatchesRest(app: FastifyInstance, ctx: AppContext): void
                 const placeholders = list.map(() => '?').join(',');
                 const found = await ctx.db.prepare(
                     `SELECT COUNT(DISTINCT user_id) AS n FROM lobby_members
-                     WHERE lobby_id = ? AND user_id IN (${placeholders})`,
+                     WHERE lobby_id = ? AND role <> 'spectator' AND user_id IN (${placeholders})`,
                 ).bind(body.lobby_id, ...list).first<{ n: number }>();
                 allParticipantsInLobby = (found?.n ?? 0) === ids.size;
             }

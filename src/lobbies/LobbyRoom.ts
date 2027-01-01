@@ -273,6 +273,8 @@ interface ChatLine {
 }
 
 const CHAT_RING_MAX = 100;
+/** How long the key from /join lets the same player back into the same room, from the last time it did. */
+const JOIN_TOKEN_KEPT_SECONDS = 12 * 3600;
 const IDLE_KICK_AFTER_MS = 90 * 1000;
 // A socket quiet for this long is asked whether it is still there when a match ends;
 // one that does not answer inside the timeout is dropped. See probeLiveness.
@@ -556,7 +558,15 @@ class LobbyRoom {
                 return;
             }
             const parsed = JSON.parse(stored) as { userId: string; lobbyId: string };
-            await ctx.kv.delete(`lobby:join:${frame.join_token}`);
+            if (parsed.lobbyId !== this.lobbyId) {
+                this.sendError(ws, 'invalid_join_token', 'Join token is for another room');
+                ws.close(4002, 'invalid_join_token');
+                return;
+            }
+            // Kept, not spent: launchers up to 1.2.0i send the same one when they reconnect, so a guest
+            // whose connection dropped for a second (or every guest, on a deploy) was thrown out. It only
+            // says who is asking: the membership below is what lets them in.
+            await ctx.kv.put(`lobby:join:${frame.join_token}`, stored, { expirationTtl: JOIN_TOKEN_KEPT_SECONDS });
             userId = parsed.userId;
             const u = await ctx.db.prepare(
                 `SELECT discord_username FROM users WHERE id = ?`,
@@ -1431,7 +1441,11 @@ class LobbyRoom {
         // /leave deletes the lobby_members row, and the first person to leave after
         // a game is usually the one who lost, so by the time the host reports the
         // result the loser may no longer look like a member at all.
-        const rosterAtStart = JSON.stringify(Object.keys(this.members));
+        //
+        // Players only. An observer sits in a map slot without playing, and everything that
+        // reads this list (the report, the confirmations, the walkouts, the achievements) takes
+        // whoever is in it for somebody who played: a 1v1 with one watching was three people.
+        const rosterAtStart = JSON.stringify(players.map((p) => p.id));
         // The teams are frozen beside it, for the same reason: the report compares the recording's
         // sides with what the room promised (teams_mismatch), and lobby_members may be gone by then.
         await ctx.db.prepare(
@@ -1469,7 +1483,11 @@ class LobbyRoom {
         // Abort is allowed for ANY member, but only inside the grace window
         // (server-authoritative — measured off our own Start clock, no client
         // timestamp trust). Past the window nobody aborts the match for everyone;
-        // leaving only removes the leaver.
+        // leaving only removes the leaver. An observer never aborts it: the match is not theirs.
+        if (this.members[attached.userId]?.role === 'spectator') {
+            this.sendError(ws, 'forbidden', 'An observer cannot abort the match');
+            return;
+        }
         const withinWindow =
             this.startedAtMs != null &&
             (Date.now() - this.startedAtMs) < LobbyRoom.ABORT_GRACE_MS;
@@ -1569,6 +1587,8 @@ class LobbyRoom {
                 ? Math.round(raw)
                 : null;
         this.noteLeft(attached.userId, clientSeconds);
+        // An observer closing their game says nothing about the match.
+        if (this.members[attached.userId]?.role === 'spectator') return;
 
         try {
             await ctx.db.prepare(GAME_EXIT_INSERT_SQL)
@@ -1972,11 +1992,16 @@ class LobbyRoom {
                 // one statement, no extra round trip on a hot path, and it asks the
                 // authoritative row instead of this object's in-memory startedAtMs, which
                 // a server restart would have cleared while the game carried on.
+                //
+                // Only for somebody who was playing, by the roster frozen at Start: the member's
+                // row, and the role with it, was deleted two statements up.
                 ctx.db.prepare(
                     `INSERT OR IGNORE INTO lobby_abandons (lobby_id, user_id)
                      SELECT ?, ? FROM lobbies
-                      WHERE id = ? AND status = 'in_game' AND competitive = 1`,
-                ).bind(this.lobbyId, userId, this.lobbyId),
+                      WHERE id = ? AND status = 'in_game' AND competitive = 1
+                        AND (roster_at_start IS NULL
+                             OR EXISTS (SELECT 1 FROM json_each(roster_at_start) WHERE value = ?))`,
+                ).bind(this.lobbyId, userId, this.lobbyId, userId),
             ]);
         } catch {
             // Best-effort: a transient DB hiccup mustn't crash the close handler.
@@ -1993,6 +2018,9 @@ class LobbyRoom {
                     ).bind(this.lobbyId).run();
                 } catch { /* best-effort */ }
                 finalizeRoom(this.lobbyId);
+                // Observers may still be attached, with nobody left to watch and no host: they
+                // are told the room closed, as when a host closes it through REST /leave.
+                if (this.attached.size > 0) ctx.rooms.close(this.lobbyId);
                 ctx.globalChat.refreshPlayers(); // room closed → its members go idle
             }
         }
@@ -2011,12 +2039,14 @@ class LobbyRoom {
      * has an open socket while preserving "the second who joined" order.
      * Idempotent: if the host is already someone other than the leaver, a prior
      * path (the other of REST /leave vs ws close) handled it. Returns false when
-     * no live member remains (caller should close the lobby).
+     * no live PLAYER remains (caller should close the lobby): the host takes slot 1 of the
+     * game and plays, starts the match and reports it, so an observer never inherits a room.
      */
     async reassignHost(ctx: AppContext, leavingUserId: string): Promise<boolean> {
         if (this.hostUserId !== leavingUserId) return true;
         const rows = await ctx.db.prepare(
-            `SELECT user_id FROM lobby_members WHERE lobby_id = ? ORDER BY joined_at ASC`,
+            `SELECT user_id FROM lobby_members WHERE lobby_id = ? AND role <> 'spectator'
+              ORDER BY joined_at ASC`,
         ).bind(this.lobbyId).all<{ user_id: string }>();
         const live = new Set<string>();
         for (const a of this.attached.values()) live.add(a.userId);

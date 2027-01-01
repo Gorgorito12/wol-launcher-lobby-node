@@ -87,6 +87,13 @@ curl http://127.0.0.1:8080/health
 > Back `.env` up before editing it (`sudo cp .env .env.bak.$(date +%F)`): `sed -i` and `nano`
 > keep no copy, and a key that is lost cannot be recovered from anywhere else.
 
+### A restart no longer empties the rooms
+
+The key that `/join` answers with lasts 12 hours from its last use instead of being spent at the first
+hello. Launchers up to 1.2.0i send the same one when they reconnect, so until this version every guest
+was thrown out of their room by a deploy or by a connection that dropped for a second. Guests already in
+a room when THIS version goes up entered with a spent key and are still thrown out, this once.
+
 ### Sessions renew themselves (`POST /auth/refresh`)
 
 A session token still lasts **7 days** (`SESSION_TTL_SECONDS`, `src/lib/jwt.ts`). Until this route,
@@ -1695,3 +1702,21 @@ when it is not known, and none depends on who asks:
   null when the room is gone. "Rematch" in Friends opens the same room with it.
 
 Check after deploying: `curl https://<server>/matches?map=ESOC%20Florida` names `map` in `filters`.
+
+## Observers, and the match of a medal (designs 170 and 169, 2026-12-31)
+
+No migration and nothing to do by hand. Deploy it before the launcher of the same version; the launchers of
+before go on as they were, and a room without observers behaves exactly as it did.
+
+**Observers.** A room with `spectator_slots` takes them through `POST /lobbies/:id/join` with `as_spectator`.
+
+- **`roster_at_start` is the players only.** The report, the confirmations, the walkouts, the achievements and the
+  rating all read that list, so a 1v1 with one observing is a 1v1.
+- An observer cannot abort the match, closing their game says nothing about it, and leaving is not a walkout.
+- **The host plays**, so the host's own join with `as_spectator` is a 403, and an observer never inherits the
+  room. When no player is left the room closes, and the observers still there are told so.
+- The tests are `src/lobbies/spectatorRoom.test.ts`.
+
+**The match of a medal.** With `general=1`, each medal of the achievements answer may carry `match`: the match it
+was won in, for "See the match". It is read in one query for the whole page, and says only what that player's public
+history says already. It is left out when there is no such match (a medal won by a rank or by a tournament).

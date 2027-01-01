@@ -582,6 +582,8 @@ export function registerLobbiesRest(app: FastifyInstance, ctx: AppContext): void
         const playing = seated?.playing ?? 0;
 
         const asSpectator = body.as_spectator === true;
+        // The host plays: slot 1 of the game is always theirs, and they start and report it.
+        if (asSpectator && lobby.host_user_id === userId) throw Errors.Forbidden();
         if (asSpectator) {
             // Refused rather than downgraded to a player seat. Someone who asked to watch and
             // is quietly seated as a player starts the game with a town centre, in a match

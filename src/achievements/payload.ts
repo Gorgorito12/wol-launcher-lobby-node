@@ -29,9 +29,20 @@ export interface PayloadItem {
     value?: number;
     ladder?: string;
     earned_at?: string;
+    match?: MedalMatch;
     locked_reason?: string;
-    tiers?: Array<{ tier: number; key: string; earned_at?: string }>;
+    tiers?: Array<{ tier: number; key: string; earned_at?: string; match?: MedalMatch }>;
     tier_reached?: number;
+}
+
+/** The match that gave a medal, as its player's history tells it. */
+export interface MedalMatch {
+    id: string;
+    map?: string;
+    /** Whoever was on their side; not there in a 1v1. */
+    with?: string[];
+    /** Neither list is there when the sides of a team match are not known. */
+    against?: string[];
 }
 
 export interface PayloadGroup {
@@ -95,6 +106,8 @@ interface PayloadInput<P> {
     earned: readonly EarnedRow[];
     self: boolean;
     ratingPrivate: boolean;
+    /** The matches the medals were won in, by id. */
+    matches?: ReadonlyMap<string, MedalMatch>;
 }
 
 /** Only medals the catalogue still has count, so a removed medal cannot push "41 of 40". */
@@ -154,6 +167,10 @@ function build(
     const mine = rows.filter((r) => r.mod_key === modKey);
     const earnedOf = (id: string, tier: number) => mine.find((r) => r.achievement_id === id && r.tier === tier);
     const counts = countByList(rows, of);
+    const wonIn = (row: EarnedRow) => {
+        const match = row.match_id ? input.matches?.get(row.match_id) : undefined;
+        return match ? { match } : {};
+    };
 
     const groups: PayloadGroup[] = of(modKey).map((g) => ({
         id: g.id,
@@ -169,7 +186,7 @@ function build(
             if (def.rule.kind === 'promotion') {
                 item.tiers = PROMOTION_TIERS.map((key, i) => {
                     const row = earnedOf(def.id, i + 1);
-                    return row ? { tier: i + 1, key, earned_at: iso(row.earned_at) } : { tier: i + 1, key };
+                    return row ? { tier: i + 1, key, earned_at: iso(row.earned_at), ...wonIn(row) } : { tier: i + 1, key };
                 });
                 item.tier_reached = item.tiers.filter((t) => t.earned_at).length;
                 return item;
@@ -178,7 +195,7 @@ function build(
             if (p?.value !== undefined && (input.self || !ladderItem)) item.value = p.value;
             if (p?.locked) item.locked_reason = p.locked;
             const row = earnedOf(def.id, 0);
-            if (row) item.earned_at = iso(row.earned_at);
+            if (row) Object.assign(item, { earned_at: iso(row.earned_at) }, wonIn(row));
             return item;
         }),
     }));
