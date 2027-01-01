@@ -20,11 +20,14 @@ import { noteLobbiesChanged } from '../global/lobbiesChanged';
 import { replyIn, type ChatReply } from '../global/reply';
 import { cleanRoomTitle } from './create';
 import { applyLanAuto, readLanAuto, readLanTeam } from './lanAuto';
-import { awaitsResult, planRoomSettings, type RoomSettings } from './roomSettings';
+import { awaitsResult, planRoomSettings, type RoomSettings, type SettingsField } from './roomSettings';
 import { SwapBoard, SWAP_TTL_MS, type SwapRequest } from './swapRequests';
 import {
+    openSeatRefusal, parseRole, roleRefusal, WatchBoard, WATCH_TTL_MS, type RoleRoom, type RoomRole, type WatchRequest,
+} from './watchRequests';
+import {
     parseTeam, resolveTeamEdit, roomOdds, shuffleTeams, startRefusal, swapRefusal, teamActionRefusal,
-    teamsAtStart, teamsEnforcedFor, teamsFit, validateTeamChange,
+    teamCapacity, teamsAtStart, teamsEnforcedFor, teamsFit, validateTeamChange,
     type OddsPlayer, type RoomOdds, type TeamChangeError, type TeamMap, type TeamNo,
 } from './roomTeams';
 import { entrantSidesForMatch } from '../tournaments/store';
@@ -124,6 +127,50 @@ const ROOM_SETTINGS_SQL =
                      WHERE x.lobby_id = l.id AND x.created_at >= l.started_at) AS reported
        FROM lobbies l WHERE l.id = ?`;
 
+/** What {@link ROOM_SETTINGS_SQL} reads. */
+interface RoomSettingsRow {
+    title: string; mod_id: string; max_players: number; spectator_slots: number | null;
+    competitive: number; game_rules: number | null; friends_only: number | null;
+    password_hash: string | null; status: string; started_at: string | null; ended_at: string | null;
+    tournament_match_id: string | null; matchmaking_match_id: string | null;
+    watching: number; playing: number; reported: number;
+}
+
+/**
+ * The write behind `set_role`. The seat is counted in the SAME statement that takes it: two people
+ * pressing the last one at once are two writes in a row, and the second changes nothing.
+ * Binds: lobby id, user id.
+ */
+const TAKE_WATCH_SEAT_SQL =
+    `UPDATE lobby_members SET role = 'spectator', is_ready = 0, team = NULL
+      WHERE lobby_id = ? AND user_id = ? AND role <> 'spectator'
+        AND EXISTS (SELECT 1 FROM lobbies l
+                     WHERE l.id = lobby_members.lobby_id AND l.status NOT IN ('in_game', 'closed')
+                       AND (SELECT COUNT(*) FROM lobby_members m
+                             WHERE m.lobby_id = l.id AND m.role = 'spectator') < l.spectator_slots)`;
+
+/** The way back, into a team when one is asked for. Binds: team, lobby id, user id, team, team, seats of a team. */
+const TAKE_PLAY_SEAT_SQL =
+    `UPDATE lobby_members SET role = 'player', is_ready = 0, team = ?
+      WHERE lobby_id = ? AND user_id = ? AND role = 'spectator'
+        AND EXISTS (SELECT 1 FROM lobbies l
+                     WHERE l.id = lobby_members.lobby_id AND l.status NOT IN ('in_game', 'closed')
+                       AND (SELECT COUNT(*) FROM lobby_members m
+                             WHERE m.lobby_id = l.id AND m.role <> 'spectator') < l.max_players - l.spectator_slots
+                       AND (? IS NULL OR (SELECT COUNT(*) FROM lobby_members m
+                             WHERE m.lobby_id = l.id AND m.role <> 'spectator' AND m.team = ?) < ?))`;
+
+/**
+ * One seat more, and it is for observing: those for playing stay as they are. Only from the shape
+ * the host was asked about, and only while whoever asked is there and still plays, or the room would
+ * keep an empty seat nobody wanted. Binds: lobby id, seats, seats to observe, user id.
+ */
+const OPEN_WATCH_SEAT_SQL =
+    `UPDATE lobbies SET max_players = max_players + 1, spectator_slots = spectator_slots + 1
+      WHERE id = ? AND status NOT IN ('in_game', 'closed') AND max_players = ? AND spectator_slots = ?
+        AND EXISTS (SELECT 1 FROM lobby_members m
+                     WHERE m.lobby_id = lobbies.id AND m.user_id = ? AND m.role <> 'spectator')`;
+
 /**
  * Per-lobby room state, in-process replacement for the Cloudflare
  * Durable Object that backed the same protocol on the Worker.
@@ -162,7 +209,8 @@ interface AttachedSocket {
      * - `room_teams`: it can pick a team, so the room may demand one (src/lobbies/roomTeams.ts);
      * - `room_stake`: it shows the points at stake;
      * - `room_edit`: it knows the frames of design 162 (teams_set, swap_requested, swap_state,
-     *   room_settings_changed), which go to nobody else.
+     *   room_settings_changed), which go to nobody else;
+     * - `room_roles`: it knows the ones of design 172 (member_role, watch_requested, watch_state).
      */
     features: Set<string>;
 }
@@ -331,6 +379,8 @@ class LobbyRoom {
     private lastSettingsAt = 0;
     /** Players asking each other to swap teams (src/lobbies/swapRequests.ts). */
     private readonly swaps = new SwapBoard();
+    /** Players asking the host for a seat to observe (src/lobbies/watchRequests.ts). */
+    private readonly watchAsks = new WatchBoard();
     /**
      * The room's shape, from the lobby row: how many PLAYING seats it has (which says whether it
      * has teams), and whether it is competitive. Null until the first hello, and read again only
@@ -421,6 +471,7 @@ class LobbyRoom {
                 delete this.members[attached.userId];
             }
             this.cancelSwaps(attached.userId);
+            this.cancelWatchAsks(attached.userId);
             this.broadcast({ type: 'member_left', user_id: attached.userId }, ws);
             // One player fewer changes the odds (and may empty a team).
             this.broadcastOdds();
@@ -515,6 +566,18 @@ class LobbyRoom {
                 break;
             case 'swap_cancel':
                 this.handleSwapCancel(attached);
+                break;
+            case 'set_role':
+                await this.handleSetRole(ws, ctx, attached, f);
+                break;
+            case 'ask_watch':
+                await this.handleAskWatch(ws, ctx, attached);
+                break;
+            case 'watch_answer':
+                await this.handleWatchAnswer(ws, ctx, attached, f);
+                break;
+            case 'watch_cancel':
+                this.cancelWatchAsks(attached.userId);
                 break;
             case 'room_settings':
                 await this.handleRoomSettings(ws, ctx, attached, f);
@@ -728,6 +791,8 @@ class LobbyRoom {
             // This server takes the frames of design 162. A launcher that does not see it keeps
             // the controls it had.
             room_edit: true,
+            // And those of design 172: changing role inside the room, and asking for a seat.
+            room_roles: true,
             // And `reply_to` in a chat frame: without this a launcher draws no "Reply".
             chat_reply: true,
             // The rest of the room's shape, as room_settings_changed names it. The launcher read
@@ -741,30 +806,7 @@ class LobbyRoom {
                 is_private: this.info.isPrivate,
             } : {}),
         });
-        const m = this.members[userId]!;
-        // Everybody BUT the member who joined receives this, so a ladder he is still being placed
-        // on goes without its number (src/elo/placementPrivacy.ts). His own room_state above
-        // carried it.
-        this.broadcast(publicRatingsFor(userId, {
-            type: 'member_joined',
-            user_id: userId,
-            discord_username: login,
-            avatar_url: avatarUrl,
-            rating,
-            rd,
-            ladder_rank: ladderRank,
-            rating_team: ratingTeam,
-            rd_team: rdTeam,
-            ladder_rank_team: ladderRankTeam,
-            badge_mode: badgeMode,
-            games_played: m.gamesPlayed,
-            games_played_team: m.gamesPlayedTeam,
-            in_placement: m.inPlacement,
-            in_placement_team: m.inPlacementTeam,
-            role,
-            team,
-            room_edit: m.room_edit,
-        }), ws);
+        this.broadcast(this.memberJoinedFrame(userId), ws);
         this.broadcastOdds(ws);
         // The points at stake: recomputed for everybody while the room waits, the frozen figure
         // for somebody reconnecting into a match.
@@ -772,7 +814,256 @@ class LobbyRoom {
         else this.sendFrozenStake(ws, userId);
     }
 
+    /**
+     * A member as everybody ELSE sees them: a ladder they are still being placed on goes without its
+     * number (src/elo/placementPrivacy.ts). Their own `room_state` carries it.
+     */
+    private memberJoinedFrame(userId: string): object {
+        const m = this.members[userId]!;
+        return publicRatingsFor(userId, {
+            type: 'member_joined',
+            user_id: userId,
+            discord_username: m.login,
+            avatar_url: m.avatarUrl,
+            rating: m.rating,
+            rd: m.rd,
+            ladder_rank: m.ladderRank,
+            rating_team: m.ratingTeam,
+            rd_team: m.rdTeam,
+            ladder_rank_team: m.ladderRankTeam,
+            badge_mode: m.badgeMode,
+            games_played: m.gamesPlayed,
+            games_played_team: m.gamesPlayedTeam,
+            in_placement: m.inPlacement,
+            in_placement_team: m.inPlacementTeam,
+            role: m.role,
+            team: m.team,
+            room_edit: m.room_edit,
+        });
+    }
+
+    // ---------- playing or observing (design 172) -------------------
+
+    /** The room as its rows say right now, or null when it is over. */
+    private async roleRoom(ctx: AppContext): Promise<{ row: RoomSettingsRow; room: RoleRoom } | null> {
+        const row = await ctx.db.prepare(ROOM_SETTINGS_SQL).bind(this.lobbyId).first<RoomSettingsRow>();
+        if (!row || row.status === 'closed') return null;
+        return {
+            row,
+            room: {
+                fixed: !!(row.tournament_match_id || row.matchmaking_match_id),
+                // The row as well as the room's own clock: a restart forgets the clock, not the match.
+                inGame: this.startedAtMs !== null || row.status === 'in_game',
+                maxPlayers: row.max_players,
+                watchSeats: row.spectator_slots ?? 0,
+                watching: row.watching,
+                playing: row.playing,
+            },
+        };
+    }
+
+    /** `set_role`: a member goes from playing to observing, or back, into a seat that is free. */
+    private async handleSetRole(
+        ws: WebSocket, ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        const id = attached.userId;
+        const me = this.members[id];
+        if (!me) return;
+        const role = parseRole(frame.role);
+        if (role !== null && role === (me.role ?? 'player')) {
+            this.send(ws, this.memberRoleFrame(id));
+            return;
+        }
+        const refusal = async (): Promise<string | null> => {
+            const now = await this.roleRoom(ctx);
+            if (!now) return 'game_in_progress';
+            const taken = this.playersInRoom().filter((p) => p.team === team).length;
+            return roleRefusal(role, id === this.hostUserId, now.room, team !== null && taken >= capacity);
+        };
+        await this.loadInfo(ctx);
+        // A side counts only where the room has two.
+        const capacity = teamCapacity(this.info?.playingSeats ?? 0);
+        const team = role === 'player' && capacity > 0 ? parseTeam(frame.team) ?? null : null;
+        const err = await refusal();
+        if (err || role === null) {
+            this.sendError(ws, err ?? 'bad_role', `Role change refused: ${err}`);
+            return;
+        }
+        const taken = role === 'spectator'
+            ? await ctx.db.prepare(TAKE_WATCH_SEAT_SQL).bind(this.lobbyId, id).run()
+            : await ctx.db.prepare(TAKE_PLAY_SEAT_SQL).bind(team, this.lobbyId, id, team, team, capacity).run();
+        if (taken.changes === 0) {
+            // Somebody took it in between, or the match began: what the room says now is why.
+            const why = await refusal() ?? (role === 'spectator' ? 'no_watch_seat' : 'no_play_seat');
+            this.sendError(ws, why, `Role change refused: ${why}`);
+            return;
+        }
+        // Somebody who asked for a seat and took one that freed asks for nothing any more.
+        this.cancelWatchAsks(id);
+        this.changedRole(ctx, id, role, team);
+    }
+
+    /** The row is written: the room in memory follows, and everybody hears it. */
+    private changedRole(ctx: AppContext, userId: string, role: RoomRole, team: TeamNo | null): void {
+        const m = this.members[userId];
+        if (!m) return;
+        m.role = role;
+        m.team = team;
+        m.ready = false;
+        this.cancelSwaps(userId);
+        this.broadcastTo('room_roles', this.memberRoleFrame(userId));
+        // An older launcher takes the role from the frame it has: of somebody already in the room,
+        // `member_joined` only changes what it says of them. Sent here and not broadcast, because
+        // nobody came in as far as Discord and the players panel are concerned.
+        const joined = this.memberJoinedFrame(userId);
+        for (const [ws, attached] of this.attached) {
+            if (ws.readyState !== 1 /* OPEN */ || attached.features.has('room_roles')) continue;
+            this.send(ws, joined);
+            this.send(ws, { type: 'member_ready', user_id: userId, ready: false });
+        }
+        this.broadcastOdds();
+        void this.refreshStakes(ctx);
+        noteLobbiesChanged();
+    }
+
+    private memberRoleFrame(userId: string): object {
+        const m = this.members[userId]!;
+        return { type: 'member_role', user_id: userId, role: m.role ?? 'player', team: m.team ?? null };
+    }
+
+    /** Who could not follow the room's seats (as `room_settings` asks). */
+    private membersToUpdate(): string[] {
+        return Object.entries(this.members).filter(([, m]) => !m.room_edit).map(([id]) => id);
+    }
+
+    /** `ask_watch`: with no seat to observe, ask the host to open one. */
+    private async handleAskWatch(ws: WebSocket, ctx: AppContext, attached: AttachedSocket): Promise<void> {
+        const from = attached.userId;
+        const refuse = (code: string, details?: object) => this.sendError(ws, code, `Seat to observe refused: ${code}`, details);
+        if (this.members[from]?.role === 'spectator') {
+            this.send(ws, this.memberRoleFrame(from));
+            return;
+        }
+        const now = await this.roleRoom(ctx);
+        if (!now) return;
+        const err = roleRefusal('spectator', from === this.hostUserId, now.room, false);
+        if (err !== 'no_watch_seat') {
+            refuse(err ?? 'watch_seat_free');
+            return;
+        }
+        const closed = openSeatRefusal(now.room, ctx.config.lobbyMaxPlayers, this.membersToUpdate());
+        if (closed) {
+            refuse(closed.code, 'user_ids' in closed ? { user_ids: closed.user_ids } : undefined);
+            return;
+        }
+        const host = this.hostUserId;
+        if (![...this.attached.values()].some((a) => a.userId === host && a.features.has('room_roles'))) {
+            refuse('watch_needs_update');
+            return;
+        }
+        const wait = this.watchAsks.waitFor(from, Date.now());
+        if (wait > 0) {
+            refuse('watch_wait', { retry_after: wait });
+            return;
+        }
+        if (this.watchAsks.find(from)) {
+            this.sendTo(from, { type: 'watch_state', from, state: 'waiting' }, 'room_roles');
+            return;
+        }
+        const request = this.watchAsks.ask(from, host);
+        // take() is false when it already ended some other way, so the timer needs no cancelling.
+        setTimeout(() => {
+            if (this.watchAsks.take(request)) this.endWatchAsk(request, 'expired');
+        }, WATCH_TTL_MS).unref?.();
+        this.sendTo(host, { type: 'watch_requested', from }, 'room_roles');
+        this.sendTo(from, { type: 'watch_state', from, state: 'waiting' }, 'room_roles');
+    }
+
+    /** `watch_answer`: yes or no, from the host. */
+    private async handleWatchAnswer(
+        ws: WebSocket, ctx: AppContext, attached: AttachedSocket, frame: Record<string, unknown>,
+    ): Promise<void> {
+        if (attached.userId !== this.hostUserId) {
+            this.sendError(ws, 'forbidden', 'Only the host can open a seat');
+            return;
+        }
+        const from = typeof frame.user_id === 'string' ? frame.user_id : '';
+        const request = this.watchAsks.find(from);
+        if (!request || !this.watchAsks.take(request)) {
+            // It ended while they were answering: say so again, so their window stops asking.
+            this.send(ws, { type: 'watch_state', from, state: 'cancelled' });
+            return;
+        }
+        if (frame.accept !== true) {
+            this.watchAsks.noteRefusal(request, Date.now());
+            this.endWatchAsk(request, 'declined');
+            return;
+        }
+        const failed = await this.openWatchSeat(ctx, request);
+        this.endWatchAsk(request, failed ? 'cancelled' : 'accepted');
+        if (failed) this.sendError(ws, failed, `Seat to observe refused: ${failed}`);
+        // Those still waiting are about a seat more, which the room may no longer have.
+        const now = await this.roleRoom(ctx);
+        if (!now || (now.room.watching >= now.room.watchSeats
+            && openSeatRefusal(now.room, ctx.config.lobbyMaxPlayers, []))) this.cancelWatchAsks(null);
+    }
+
+    /**
+     * The host said yes: one seat more and its role, together or not at all. Everything is looked at
+     * again, because the match may have begun or whoever asked may have left. The code when it could
+     * not be, or null.
+     */
+    private async openWatchSeat(ctx: AppContext, request: WatchRequest): Promise<string | null> {
+        const { from } = request;
+        const now = await this.roleRoom(ctx);
+        if (!now || !this.members[from]) return 'not_in_room';
+        const err = roleRefusal('spectator', from === this.hostUserId, now.room, false);
+        if (err !== null && err !== 'no_watch_seat') return err;
+        // Somebody left one free meanwhile: the yes stands and the room does not grow.
+        const grows = err === 'no_watch_seat';
+        const closed = grows ? openSeatRefusal(now.room, ctx.config.lobbyMaxPlayers, this.membersToUpdate()) : null;
+        if (closed) return closed.code;
+        const sit = ctx.db.prepare(TAKE_WATCH_SEAT_SQL).bind(this.lobbyId, from);
+        await ctx.db.batch(grows
+            ? [ctx.db.prepare(OPEN_WATCH_SEAT_SQL).bind(this.lobbyId, now.room.maxPlayers, now.room.watchSeats, from), sit]
+            : [sit]);
+        const seated = await ctx.db.prepare(`SELECT role FROM lobby_members WHERE lobby_id = ? AND user_id = ?`)
+            .bind(this.lobbyId, from).first<{ role: string }>();
+        if (seated?.role !== 'spectator') return 'not_in_room';
+        if (grows) {
+            await this.rereadInfo(ctx);
+            const { row } = now;
+            notifyRoomChanged(this.lobbyId, { maxPlayers: row.max_players + 1 });
+            // The seats for playing are the same ones, so nobody's "ready" is asked again.
+            this.broadcastTo('room_edit', this.settingsFrame({
+                title: row.title, maxPlayers: row.max_players + 1, spectatorSlots: (row.spectator_slots ?? 0) + 1,
+                competitive: row.competitive === 1, gameRules: row.game_rules ?? 0,
+                friendsOnly: row.friends_only === 1, passwordHash: row.password_hash,
+            }, ['max_players', 'spectator_slots'], false, this.hostUserId));
+        }
+        this.changedRole(ctx, from, 'spectator', null);
+        return null;
+    }
+
+    /** End this person's question, or all of them with null: what they were about changed. */
+    private cancelWatchAsks(from: string | null): void {
+        for (const request of this.watchAsks.drop(from)) this.endWatchAsk(request, 'cancelled');
+    }
+
+    /** Both hear how it ended: one waits for it, and the other's window has to stop asking. */
+    private endWatchAsk(r: WatchRequest, state: 'accepted' | 'declined' | 'expired' | 'cancelled'): void {
+        for (const id of [r.from, r.host]) this.sendTo(id, { type: 'watch_state', from: r.from, state }, 'room_roles');
+    }
+
     // ---------- room teams -----------------------------------------
+
+    /** Read it again after the row changed, and keep what there was if that fails. */
+    private async rereadInfo(ctx: AppContext): Promise<void> {
+        const before = this.info;
+        this.info = null;
+        await this.loadInfo(ctx);
+        this.info ??= before;
+    }
 
     /** Read the room's shape, once. Best-effort: on failure the room simply has no teams. */
     private async loadInfo(ctx: AppContext): Promise<void> {
@@ -1461,6 +1752,7 @@ class LobbyRoom {
         clearLiveMemo();
         const startsAtMs = this.startedAtMs + LobbyRoom.COUNTDOWN_MS;
         this.cancelSwaps(null);
+        this.cancelWatchAsks(null);
         this.broadcast({
             type: 'game_countdown',
             starts_at_ms: startsAtMs,
@@ -1814,13 +2106,7 @@ class LobbyRoom {
         }
         const by = attached.userId;
         try {
-            const row = await ctx.db.prepare(ROOM_SETTINGS_SQL).bind(this.lobbyId).first<{
-                title: string; mod_id: string; max_players: number; spectator_slots: number | null;
-                competitive: number; game_rules: number | null; friends_only: number | null;
-                password_hash: string | null; status: string; started_at: string | null; ended_at: string | null;
-                tournament_match_id: string | null; matchmaking_match_id: string | null;
-                watching: number; playing: number; reported: number;
-            }>();
+            const row = await ctx.db.prepare(ROOM_SETTINGS_SQL).bind(this.lobbyId).first<RoomSettingsRow>();
             if (!row || row.status === 'closed') return; // it ended under him and his socket is closing
             // The row as well as the room's own clock: a restart forgets the clock, not the match.
             if (this.startedAtMs !== null || row.status === 'in_game') {
@@ -1852,7 +2138,7 @@ class LobbyRoom {
                     modId: row.mod_id,
                 },
                 inside: { playing: row.playing, watching: row.watching },
-                notUpdated: Object.entries(this.members).filter(([, m]) => !m.room_edit).map(([id]) => id),
+                notUpdated: this.membersToUpdate(),
             });
             if ('refusal' in planned) {
                 const { code, ...details } = planned.refusal;
@@ -1861,21 +2147,7 @@ class LobbyRoom {
                 return;
             }
             const { next, changed, shapeChanged, playingSeats } = planned.plan;
-            const settingsFrame = () => ({
-                type: 'room_settings_changed',
-                title: next.title,
-                max_players: next.maxPlayers,
-                spectator_slots: next.spectatorSlots,
-                competitive: next.competitive,
-                game_rules: next.gameRules,
-                friends_only: next.friendsOnly,
-                // Whether there is one, never which: the password is in no frame.
-                is_private: next.passwordHash !== null,
-                changed,
-                ready_cleared: shapeChanged,
-                teams: this.teamsNow(),
-                by,
-            });
+            const settingsFrame = () => this.settingsFrame(next, changed, shapeChanged, by);
             if (changed.length === 0) {
                 // Nothing to do, but he is waiting to hear it, above all when he asked for a
                 // competitive room and this mod does not rank. Nobody else needs to know.
@@ -1922,11 +2194,10 @@ class LobbyRoom {
 
             this.lastSettingsAt = Date.now();
             this.lastTitle = next.title;
-            const before = this.info;
-            this.info = null;
-            await this.loadInfo(ctx);
-            this.info ??= before;
+            await this.rereadInfo(ctx);
             this.cancelSwaps(null);
+            // Those waiting were about the seats there were.
+            if (changed.includes('max_players') || changed.includes('spectator_slots')) this.cancelWatchAsks(null);
 
             // To strangers the room closed: its Discord message stops inviting. Otherwise it follows
             // the change. Before the frames, because a rename among them would edit it once more.
@@ -1957,6 +2228,25 @@ class LobbyRoom {
             console.warn('room settings: could not change', this.lobbyId, err);
             this.sendError(ws, 'internal', 'The room could not be changed');
         }
+    }
+
+    /** The room as it stays, for everybody who can follow it. */
+    private settingsFrame(next: RoomSettings, changed: readonly SettingsField[], readyCleared: boolean, by: string): object {
+        return {
+            type: 'room_settings_changed',
+            title: next.title,
+            max_players: next.maxPlayers,
+            spectator_slots: next.spectatorSlots,
+            competitive: next.competitive,
+            game_rules: next.gameRules,
+            friends_only: next.friendsOnly,
+            // Whether there is one, never which: the password is in no frame.
+            is_private: next.passwordHash !== null,
+            changed,
+            ready_cleared: readyCleared,
+            teams: this.teamsNow(),
+            by,
+        };
     }
 
     // ---------- host migration / disconnect cleanup ---------------
@@ -2060,6 +2350,8 @@ class LobbyRoom {
             `UPDATE lobbies SET host_user_id = ? WHERE id = ?`,
         ).bind(next, this.lobbyId).run();
         this.hostUserId = next;
+        // Nobody asked the new one.
+        this.cancelWatchAsks(null);
         this.broadcast({
             type: 'host_changed',
             new_host_user_id: next,
@@ -2166,10 +2458,10 @@ class LobbyRoom {
         }
     }
 
-    /** A `room_edit` frame for one person, on every socket of his that knows it. */
-    private sendTo(userId: string, frame: object): void {
+    /** A frame for one person, on every socket of theirs that announced `feature`. */
+    private sendTo(userId: string, frame: object, feature = 'room_edit'): void {
         for (const [ws, attached] of this.attached) {
-            if (attached.userId === userId && ws.readyState === 1 && attached.features.has('room_edit')) {
+            if (attached.userId === userId && ws.readyState === 1 && attached.features.has(feature)) {
                 this.send(ws, frame);
             }
         }
